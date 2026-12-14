@@ -1,65 +1,155 @@
 {
   "entities": {
-    "TuitionRequest": {
-      "title": "TuitionRequest",
-      "description": "Guardian tuition request requirements",
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Authorized administrator registry entry keyed by Firebase Auth UID",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "guardianName": { "type": "string" },
-        "guardianPhone": { "type": "string" },
-        "studentClass": { "type": "string" },
-        "medium": { "type": "string" },
-        "subjects": { "type": "array" },
-        "location": { "type": "string" },
-        "area": { "type": "string" },
-        "monthlyBudget": { "type": "number" },
-        "status": { "type": "string", "enum": ["pending", "verified", "converted_to_job", "cancelled", "completed"] },
-        "createdAt": { "type": "string" }
+        "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "role": { "type": "string", "enum": ["super_admin", "admin", "moderator"] },
+        "grantedAt": { "type": "string", "maxLength": 64 }
       },
-      "required": ["id", "guardianName", "guardianPhone", "studentClass", "area", "status", "createdAt"]
+      "required": ["email", "role"]
+    },
+    "SystemSettingsPublic": {
+      "title": "SystemSettingsPublic",
+      "description": "Public platform branding, contact numbers, payment account numbers, and configuration",
+      "type": "object",
+      "properties": {
+        "appName": { "type": "string", "maxLength": 80 },
+        "publicPhone": { "type": "string", "maxLength": 32 },
+        "whatsAppRaw": { "type": "string", "maxLength": 32 },
+        "whatsAppIntl": { "type": "string", "maxLength": 32 },
+        "officeAddress": { "type": "string", "maxLength": 300 },
+        "supportEmail": { "type": "string", "maxLength": 160 },
+        "noticeMarquee": { "type": "string", "maxLength": 1000 },
+        "requireTutorVerificationToPublish": { "type": "boolean" },
+        "allowDirectGuardianTutorCall": { "type": "boolean" },
+        "defaultCurrency": { "type": "string", "maxLength": 12 },
+        "paymentAccounts": { "type": "object" },
+        "socialLinks": { "type": "object" },
+        "isDemoDataEnabled": { "type": "boolean" }
+      },
+      "required": ["appName", "publicPhone", "supportEmail"]
+    },
+    "User": {
+      "title": "User",
+      "description": "Platform user account record (private owner/admin access only)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "firebaseUid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["admin", "tutor", "guardian"] },
+        "adminRoleLevel": { "type": "string", "enum": ["super_admin", "admin", "moderator"] },
+        "status": { "type": "string", "enum": ["active", "suspended", "pending"] },
+        "gender": { "type": "string", "enum": ["male", "female", "other"] },
+        "location": { "type": "string", "maxLength": 240 },
+        "district": { "type": "string", "maxLength": 80 },
+        "avatar": { "type": "string", "maxLength": 1000000 },
+        "authEmail": { "type": "string", "maxLength": 160 },
+        "authProvider": { "type": "string", "maxLength": 64 },
+        "firebaseAuthSynced": { "type": "boolean" },
+        "studentInfo": { "type": "string", "maxLength": 500 },
+        "preferredMedium": { "type": "string", "maxLength": 80 },
+        "bio": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "role", "status", "createdAt"]
     },
     "TutorProfile": {
       "title": "TutorProfile",
-      "description": "Tutor registration and multi-category verified CV details",
+      "description": "Private full tutor registration, KYC documents, and multi-category verified CV details",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "userId": { "type": "string" },
-        "fullName": { "type": "string" },
-        "photo": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "firebaseUid": { "type": "string", "maxLength": 128 },
+        "fullName": { "type": "string", "maxLength": 160 },
+        "photo": { "type": "string", "maxLength": 1000000 },
         "gender": { "type": "string", "enum": ["male", "female"] },
-        "phone": { "type": "string" },
-        "email": { "type": "string" },
-        "district": { "type": "string" },
-        "area": { "type": "string" },
-        "university": { "type": "string" },
+        "phone": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 160 },
+        "district": { "type": "string", "maxLength": 80 },
+        "area": { "type": "string", "maxLength": 160 },
+        "university": { "type": "string", "maxLength": 200 },
         "tutorCategory": { "type": "string", "enum": ["general", "qawmi_madrasa", "alia_madrasa"] },
         "selectedCategories": { "type": "array" },
         "categoryCvs": { "type": "object" },
         "categoryCompletion": { "type": "object" },
         "verificationStatus": { "type": "string", "enum": ["draft", "pending", "verified", "rejected", "suspended"] },
         "completionPercentage": { "type": "number" },
-        "createdAt": { "type": "string" }
+        "createdAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "userId", "verificationStatus"]
     },
-    "TuitionJob": {
-      "title": "TuitionJob",
-      "description": "Published tuition circulars",
+    "PublicTutorProjection": {
+      "title": "PublicTutorProjection",
+      "description": "PII-stripped verified tutor directory card readable publicly",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "title": { "type": "string" },
-        "classLevel": { "type": "string" },
-        "medium": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "fullName": { "type": "string", "maxLength": 160 },
+        "photo": { "type": "string", "maxLength": 1000000 },
+        "gender": { "type": "string", "enum": ["male", "female"] },
+        "district": { "type": "string", "maxLength": 80 },
+        "area": { "type": "string", "maxLength": 160 },
+        "university": { "type": "string", "maxLength": 200 },
+        "tutorCategory": { "type": "string", "enum": ["general", "qawmi_madrasa", "alia_madrasa"] },
+        "selectedCategories": { "type": "array" },
+        "verificationStatus": { "type": "string", "enum": ["verified"] },
+        "completionPercentage": { "type": "number" },
+        "expectedSalary": { "type": "number" },
+        "rating": { "type": "number" },
+        "totalReviews": { "type": "number" }
+      },
+      "required": ["id", "userId", "fullName", "verificationStatus"]
+    },
+    "TuitionRequest": {
+      "title": "TuitionRequest",
+      "description": "Guardian tuition request requirements (contains guardian phone/address PII)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "guardianId": { "type": "string", "maxLength": 128 },
+        "guardianFirebaseUid": { "type": "string", "maxLength": 128 },
+        "guardianName": { "type": "string", "maxLength": 160 },
+        "guardianPhone": { "type": "string", "maxLength": 32 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "studentClass": { "type": "string", "maxLength": 120 },
+        "medium": { "type": "string", "maxLength": 80 },
         "subjects": { "type": "array" },
-        "area": { "type": "string" },
-        "district": { "type": "string" },
+        "location": { "type": "string", "maxLength": 300 },
+        "area": { "type": "string", "maxLength": 160 },
+        "monthlyBudget": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "verified", "converted_to_job", "cancelled", "completed", "rejected"] },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "guardianName", "studentClass", "area", "status", "createdAt"]
+    },
+    "TuitionJob": {
+      "title": "TuitionJob",
+      "description": "Published tuition circulars shown on live job board",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "guardianId": { "type": "string", "maxLength": 128 },
+        "guardianFirebaseUid": { "type": "string", "maxLength": 128 },
+        "guardianRequestId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 240 },
+        "classLevel": { "type": "string", "maxLength": 120 },
+        "medium": { "type": "string", "maxLength": 80 },
+        "subjects": { "type": "array" },
+        "area": { "type": "string", "maxLength": 160 },
+        "district": { "type": "string", "maxLength": 80 },
         "salary": { "type": "number" },
         "status": { "type": "string", "enum": ["published", "in_review", "demo_stage", "appointed", "closed"] },
         "totalApplications": { "type": "number" },
-        "postedDate": { "type": "string" }
+        "postedDate": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "title", "classLevel", "area", "status", "postedDate"]
     },
@@ -68,76 +158,288 @@
       "description": "Tutor application for a tuition circular",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "jobId": { "type": "string" },
-        "tutorId": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128 },
+        "jobId": { "type": "string", "maxLength": 128 },
+        "tutorId": { "type": "string", "maxLength": 128 },
+        "tutorFirebaseUid": { "type": "string", "maxLength": 128 },
+        "guardianFirebaseUid": { "type": "string", "maxLength": 128 },
+        "participantUids": { "type": "array" },
         "status": { "type": "string", "enum": ["applied", "shortlisted", "demo_scheduled", "selected", "rejected"] },
-        "appliedAt": { "type": "string" }
+        "appliedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "jobId", "tutorId", "status", "appliedAt"]
     },
-    "User": {
-      "title": "User",
-      "description": "Platform user account record",
+    "DemoClass": {
+      "title": "DemoClass",
+      "description": "Scheduled free demo class between tutor and guardian",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "phone": { "type": "string" },
-        "email": { "type": "string" },
-        "role": { "type": "string", "enum": ["admin", "tutor", "guardian"] },
-        "status": { "type": "string", "enum": ["active", "suspended", "pending"] },
-        "location": { "type": "string" },
-        "district": { "type": "string" },
-        "avatar": { "type": "string" },
-        "firebaseUid": { "type": "string" },
-        "authEmail": { "type": "string" },
-        "authProvider": { "type": "string" },
-        "firebaseAuthSynced": { "type": "boolean" },
-        "studentInfo": { "type": "string" },
-        "preferredMedium": { "type": "string" },
-        "bio": { "type": "string" },
-        "createdAt": { "type": "string" }
+        "id": { "type": "string", "maxLength": 128 },
+        "tutorId": { "type": "string", "maxLength": 128 },
+        "guardianId": { "type": "string", "maxLength": 128 },
+        "participantUids": { "type": "array" },
+        "jobId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["scheduled", "completed", "rescheduled", "cancelled"] },
+        "date": { "type": "string", "maxLength": 64 }
       },
-      "required": ["id", "role", "status", "createdAt"]
+      "required": ["id", "tutorId", "guardianId", "status", "date"]
     },
-    "AdminRecord": {
-      "title": "AdminRecord",
-      "description": "Authorized administrator lookup entry",
+    "TuitionConfirmation": {
+      "title": "TuitionConfirmation",
+      "description": "Confirmed tuition contract between tutor and guardian",
       "type": "object",
       "properties": {
-        "email": { "type": "string" },
-        "phone": { "type": "string" },
-        "role": { "type": "string" },
-        "grantedAt": { "type": "string" }
+        "id": { "type": "string", "maxLength": 128 },
+        "tutorId": { "type": "string", "maxLength": 128 },
+        "guardianId": { "type": "string", "maxLength": 128 },
+        "participantUids": { "type": "array" },
+        "monthlyFee": { "type": "number" },
+        "status": { "type": "string", "enum": ["confirmed", "cancelled", "completed"] },
+        "startDate": { "type": "string", "maxLength": 64 }
       },
-      "required": ["email", "role"]
+      "required": ["id", "tutorId", "guardianId", "monthlyFee", "status"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Daily class attendance and lesson study log",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "tutorId": { "type": "string", "maxLength": 128 },
+        "guardianId": { "type": "string", "maxLength": 128 },
+        "participantUids": { "type": "array" },
+        "date": { "type": "string", "maxLength": 64 },
+        "verifiedByGuardian": { "type": "boolean" }
+      },
+      "required": ["id", "tutorId", "guardianId", "date"]
+    },
+    "PaymentRecord": {
+      "title": "PaymentRecord",
+      "description": "Tuition salary and fee invoice or receipt record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "tutorId": { "type": "string", "maxLength": 128 },
+        "guardianId": { "type": "string", "maxLength": 128 },
+        "participantUids": { "type": "array" },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["due", "paid", "verified"] }
+      },
+      "required": ["id", "tutorId", "guardianId", "amount", "status"]
+    },
+    "CertificateRecord": {
+      "title": "CertificateRecord",
+      "description": "Official TutorHat experience or verification certificate",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "tutorId": { "type": "string", "maxLength": 128 },
+        "tutorFirebaseUid": { "type": "string", "maxLength": 128 },
+        "verificationCode": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["active", "revoked"] }
+      },
+      "required": ["id", "tutorId", "verificationCode", "status"]
+    },
+    "ReviewRecord": {
+      "title": "ReviewRecord",
+      "description": "Guardian review and rating for a tutor (approved reviews readable publicly)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "tutorId": { "type": "string", "maxLength": 128 },
+        "guardianId": { "type": "string", "maxLength": 128 },
+        "guardianFirebaseUid": { "type": "string", "maxLength": 128 },
+        "participantUids": { "type": "array" },
+        "rating": { "type": "number" },
+        "comment": { "type": "string", "maxLength": 1500 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] }
+      },
+      "required": ["id", "tutorId", "guardianId", "rating", "status"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "User-scoped platform notification item",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "firebaseUid": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "message": { "type": "string", "maxLength": 1000 },
+        "read": { "type": "boolean" },
+        "date": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "userId", "title", "read"]
+    },
+    "NoticeItem": {
+      "title": "NoticeItem",
+      "description": "Platform notice board announcements",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 240 },
+        "description": { "type": "string", "maxLength": 3000 },
+        "category": { "type": "string", "enum": ["general", "tutors", "guardians"] },
+        "status": { "type": "string", "enum": ["published", "draft", "archived"] },
+        "publishedDate": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "title", "status"]
+    },
+    "ContactMessage": {
+      "title": "ContactMessage",
+      "description": "Contact page inquiry message (admin read/manage only)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 160 },
+        "mobile": { "type": "string", "maxLength": 32 },
+        "subject": { "type": "string", "maxLength": 240 },
+        "message": { "type": "string", "maxLength": 3000 },
+        "status": { "type": "string", "enum": ["unread", "read", "replied"] },
+        "date": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "name", "mobile", "message", "status"]
+    },
+    "ReferralRecord": {
+      "title": "ReferralRecord",
+      "description": "Referral invite and reward tracking",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "referrerId": { "type": "string", "maxLength": 128 },
+        "referrerFirebaseUid": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "completed", "rewarded"] }
+      },
+      "required": ["id", "referrerId", "status"]
+    },
+    "StudentProgressReport": {
+      "title": "StudentProgressReport",
+      "description": "Monthly academic evaluation report shared between tutor and guardian",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "tutorId": { "type": "string", "maxLength": 128 },
+        "guardianId": { "type": "string", "maxLength": 128 },
+        "participantUids": { "type": "array" },
+        "studentName": { "type": "string", "maxLength": 160 },
+        "overallGrade": { "type": "string", "maxLength": 32 }
+      },
+      "required": ["id", "tutorId", "guardianId", "studentName"]
+    },
+    "ChatConversation": {
+      "title": "ChatConversation",
+      "description": "Direct messaging thread metadata between guardian and tutor",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "participantIds": { "type": "array" },
+        "participantUids": { "type": "array" },
+        "guardianId": { "type": "string", "maxLength": 128 },
+        "tutorId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "archived"] }
+      },
+      "required": ["id", "participantIds", "guardianId", "tutorId"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Individual chat message inside a conversation",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "senderId": { "type": "string", "maxLength": 128 },
+        "receiverId": { "type": "string", "maxLength": 128 },
+        "participantUids": { "type": "array" },
+        "text": { "type": "string", "maxLength": 4000 },
+        "read": { "type": "boolean" }
+      },
+      "required": ["id", "conversationId", "senderId", "receiverId", "text"]
     }
   },
   "firestore": {
-    "/requests/{requestId}": {
-      "schema": "TuitionRequest",
-      "description": "Collection of guardian tuition requests"
+    "/admins/{adminId}": {
+      "schema": "AdminRecord",
+      "description": "Authorized admin lookup registry"
     },
-    "/tutors/{tutorId}": {
-      "schema": "TutorProfile",
-      "description": "Collection of tutor profiles and CVs"
-    },
-    "/jobs/{jobId}": {
-      "schema": "TuitionJob",
-      "description": "Collection of available tuition circulars"
-    },
-    "/applications/{applicationId}": {
-      "schema": "JobApplication",
-      "description": "Collection of applications submitted by tutors"
+    "/settings/{settingId}": {
+      "schema": "SystemSettingsPublic",
+      "description": "Public config under settings/public and admin security config under settings/adminSecurity"
     },
     "/users/{userId}": {
       "schema": "User",
-      "description": "Collection of registered users"
+      "description": "Registered guardian, tutor, and admin accounts"
     },
-    "/admins/{adminId}": {
-      "schema": "AdminRecord",
-      "description": "Admin authorization registry"
+    "/tutors/{tutorId}": {
+      "schema": "TutorProfile",
+      "description": "Full tutor profiles including KYC documents and multi-category CVs"
+    },
+    "/public_tutors/{tutorId}": {
+      "schema": "PublicTutorProjection",
+      "description": "Publicly browseable verified tutor profiles without private PII"
+    },
+    "/requests/{requestId}": {
+      "schema": "TuitionRequest",
+      "description": "Guardian tuition request submissions"
+    },
+    "/jobs/{jobId}": {
+      "schema": "TuitionJob",
+      "description": "Live tuition job circulars"
+    },
+    "/applications/{applicationId}": {
+      "schema": "JobApplication",
+      "description": "Tutor applications for tuition circulars"
+    },
+    "/demos/{demoId}": {
+      "schema": "DemoClass",
+      "description": "Free demo class schedules between tutors and guardians"
+    },
+    "/confirmations/{confId}": {
+      "schema": "TuitionConfirmation",
+      "description": "Official confirmed tuition agreements"
+    },
+    "/attendance/{attId}": {
+      "schema": "AttendanceRecord",
+      "description": "Class attendance and daily topic logs"
+    },
+    "/payments/{paymentId}": {
+      "schema": "PaymentRecord",
+      "description": "Tuition fee invoices and payment receipts"
+    },
+    "/certificates/{certId}": {
+      "schema": "CertificateRecord",
+      "description": "Admin-issued verified tutor experience certificates"
+    },
+    "/reviews/{reviewId}": {
+      "schema": "ReviewRecord",
+      "description": "Tutor ratings and guardian reviews"
+    },
+    "/notifications/{notifId}": {
+      "schema": "NotificationItem",
+      "description": "User-scoped notifications"
+    },
+    "/notices/{noticeId}": {
+      "schema": "NoticeItem",
+      "description": "Published notice board items"
+    },
+    "/messages/{messageId}": {
+      "schema": "ContactMessage",
+      "description": "Contact page inquiries for admin review"
+    },
+    "/referrals/{referralId}": {
+      "schema": "ReferralRecord",
+      "description": "User referral tracking records"
+    },
+    "/progress_reports/{reportId}": {
+      "schema": "StudentProgressReport",
+      "description": "Student monthly evaluation reports"
+    },
+    "/chat_conversations/{convId}": {
+      "schema": "ChatConversation",
+      "description": "Direct messaging conversation threads"
+    },
+    "/chat_messages/{msgId}": {
+      "schema": "ChatMessage",
+      "description": "Messages inside direct conversations"
     }
   }
 }

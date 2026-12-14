@@ -1,5 +1,6 @@
-import express, { Request, Response } from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -7,11 +8,19 @@ import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
+const portArgIdx = process.argv.indexOf('--port');
+const cliPort = portArgIdx >= 0 ? Number(process.argv[portArgIdx + 1]) : 0;
+const envPort = Number(process.env.PORT);
+const nginxPort = Number(process.env.NGINX_PORT);
+const PORT =
+  (cliPort > 0 ? cliPort : 0) ||
+  (process.env.NODE_ENV !== 'production' && envPort && nginxPort && envPort === nginxPort
+    ? Number(process.env.DEFAULT_APP_PORT) || 3000
+    : envPort) ||
+  3000;
 const DATA_DIR = path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 
-// Ensure data folder exists
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
@@ -41,7 +50,21 @@ interface ServerDb {
 }
 
 const DEFAULT_SALT = 'tutorhat_sec_salt_';
-const DEFAULT_INITIAL_PIN_HASH = 'de2d3061d2ebb9c5031fd1082ada07b42652451de2e9b2ae9a33175b894d5482';
+const ADMIN_AUTH_FAILURES = new Map<string, { count: number; lockUntil: number }>();
+const ACTIVE_ADMIN_TOKENS = new Map<string, { adminId: string; expiresAt: number }>();
+
+function hashSha256(value: string, salt: string = DEFAULT_SALT): string {
+  return crypto.createHash('sha256').update(`${salt}${value}`).digest('hex');
+}
+
+function timingSafeHexMatch(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  } catch {
+    return false;
+  }
+}
 
 function getInitialDb(): ServerDb {
   return {
@@ -53,7 +76,7 @@ function getInitialDb(): ServerDb {
       {
         id: 'user_admin_01',
         name: 'Super Admin Mamun',
-        email: 'admin@tutorhat.com',
+        email: 'mamuntv01980@gmail.com',
         phone: '01752617360',
         role: 'admin',
         gender: 'male',
@@ -76,6 +99,10 @@ function getInitialDb(): ServerDb {
       requireTutorVerificationToPublish: true,
       allowDirectGuardianTutorCall: false,
       defaultCurrency: '৳',
+      paymentAccounts: {
+        bkashNumber: '01610582917',
+        nagadNumber: '01610582917'
+      },
       socialLinks: {
         facebook: 'https://facebook.com/tutorhatbd',
         whatsapp: 'https://wa.me/8801752617360'
@@ -83,9 +110,9 @@ function getInitialDb(): ServerDb {
     },
     adminSecurity: {
       primaryAdminPhone: '01752617360',
-      primaryAdminEmail: 'admin@tutorhat.com',
-      adminPasswordHash: '', // Will accept standard default or custom set password
-      adminPinHash: DEFAULT_INITIAL_PIN_HASH,
+      primaryAdminEmail: 'mamuntv01980@gmail.com',
+      adminPasswordHash: process.env.ADMIN_PASSWORD_HASH || '',
+      adminPinHash: process.env.ADMIN_PIN_HASH || '',
       adminPinSalt: DEFAULT_SALT,
       twoFactorEnabled: false
     },
@@ -94,21 +121,31 @@ function getInitialDb(): ServerDb {
 }
 
 function loadDb(): ServerDb {
+  const LEGACY_DEFAULT_HASH = '9ba5b4d71a7b4455e4230a991e795c0fd2d91c179ee0671b7add49cf9be962fb';
   try {
     if (fs.existsSync(DB_FILE)) {
       const content = fs.readFileSync(DB_FILE, 'utf-8');
       const parsed = JSON.parse(content);
+      const rawSec = parsed.adminSecurity || {};
+      const cleanedPasswordHash =
+        rawSec.adminPasswordHash === LEGACY_DEFAULT_HASH ? (process.env.ADMIN_PASSWORD_HASH || '') : rawSec.adminPasswordHash;
+      const cleanedPinHash =
+        rawSec.adminPinHash === LEGACY_DEFAULT_HASH ? (process.env.ADMIN_PIN_HASH || '') : rawSec.adminPinHash;
       return {
         ...getInitialDb(),
         ...parsed,
-        // Guarantee requests and jobs start fresh if requested
         requests: Array.isArray(parsed.requests) ? parsed.requests : [],
         jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [],
         applications: Array.isArray(parsed.applications) ? parsed.applications : [],
         tutors: Array.isArray(parsed.tutors) ? parsed.tutors : [],
         adminSecurity: {
           ...getInitialDb().adminSecurity,
-          ...(parsed.adminSecurity || {})
+          ...rawSec,
+          primaryAdminEmail: rawSec.primaryAdminEmail && rawSec.primaryAdminEmail !== 'admin@tutorhat.com'
+            ? rawSec.primaryAdminEmail
+            : 'mamuntv01980@gmail.com',
+          adminPasswordHash: cleanedPasswordHash || '',
+          adminPinHash: cleanedPinHash || ''
         }
       };
     }
@@ -129,17 +166,68 @@ function saveDb(data: ServerDb): void {
   }
 }
 
+function sanitizeUser(user: any) {
+  if (!user || typeof user !== 'object') return user;
+  const { passwordHash, passwordSalt, adminPinHash, adminPinSalt, ...safe } = user;
+  return safe;
+}
+
+function sanitizePublicTutor(tutor: any) {
+  if (!tutor || typeof tutor !== 'object') return tutor;
+  const {
+    nidNumber,
+    nidFrontPhoto,
+    nidBackPhoto,
+    studentIdCardPhoto,
+    certificatePhoto,
+    passwordHash,
+    passwordSalt,
+    ...safe
+  } = tutor;
+  return safe;
+}
+
+function isAdminAuthorized(req: Request): boolean {
+  const token = req.headers['x-admin-token'];
+  if (typeof token === 'string') {
+    const entry = ACTIVE_ADMIN_TOKENS.get(token);
+    if (entry && entry.expiresAt > Date.now()) {
+      return true;
+    }
+    ACTIVE_ADMIN_TOKENS.delete(token);
+  }
+  return false;
+}
+
+function requireAdminMiddleware(req: Request, res: Response, next: NextFunction) {
+  if (!isAdminAuthorized(req)) {
+    return res.status(401).json({ success: false, message: 'Admin authentication required.' });
+  }
+  next();
+}
+
 async function startServer() {
   const app = express();
 
   app.use(express.json({ limit: '20mb' }));
   app.use(express.urlencoded({ extended: true, limit: '20mb' }));
 
-  // CORS headers for multi-device support
+  const allowedOrigins = new Set(
+    [
+      'http://localhost:3000',
+      'http://127.0.0.1:3000',
+      ...(process.env.ALLOWED_ORIGIN ? process.env.ALLOWED_ORIGIN.split(',').map(s => s.trim()) : [])
+    ].filter(Boolean)
+  );
+
   app.use((req, res, next) => {
-    res.header('Access-Control-Allow-Origin', '*');
+    const origin = req.headers.origin;
+    if (origin && allowedOrigins.has(origin)) {
+      res.header('Access-Control-Allow-Origin', origin);
+      res.header('Vary', 'Origin');
+    }
     res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Admin-Token');
     if (req.method === 'OPTIONS') {
       return res.sendStatus(200);
     }
@@ -147,20 +235,45 @@ async function startServer() {
   });
 
   // ==========================================
-  // API ROUTES
+  // API ROUTES (Sanitized & Protected)
   // ==========================================
 
-  // 1. Full State Sync
+  // 1. Safe Sync (Never exposes adminSecurity hashes or user password hashes)
   app.get('/api/sync', (req: Request, res: Response) => {
     const db = loadDb();
-    res.json({
+    const isAdmin = isAdminAuthorized(req);
+
+    if (isAdmin) {
+      return res.json({
+        success: true,
+        data: {
+          ...db,
+          users: (db.users || []).map(sanitizeUser),
+          adminSecurity: {
+            primaryAdminPhone: db.adminSecurity?.primaryAdminPhone,
+            primaryAdminEmail: db.adminSecurity?.primaryAdminEmail,
+            twoFactorEnabled: Boolean(db.adminSecurity?.twoFactorEnabled),
+            configured: Boolean(db.adminSecurity?.adminPasswordHash || db.adminSecurity?.adminPinHash)
+          }
+        }
+      });
+    }
+
+    return res.json({
       success: true,
-      data: db
+      data: {
+        jobs: (db.jobs || []).filter((j: any) => j.status === 'published'),
+        tutors: (db.tutors || [])
+          .filter((t: any) => t.verificationStatus === 'verified')
+          .map(sanitizePublicTutor),
+        settings: db.settings,
+        lastUpdated: db.lastUpdated
+      }
     });
   });
 
-  // 2. Clear all fake/demo data
-  app.post('/api/reset-demo', (req: Request, res: Response) => {
+  // 2. Wipe non-admin data (Admin only)
+  app.post('/api/reset-demo', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
     db.requests = [];
     db.jobs = [];
@@ -173,14 +286,18 @@ async function startServer() {
     db.certificates = [];
     db.reviews = [];
     db.users = (db.users || []).filter(
-      (u: any) => u.role === 'admin' || u.id === 'user_admin_01' || u.email === 'admin@tutorhat.com' || u.phone === '01752617360'
+      (u: any) =>
+        u.role === 'admin' ||
+        u.id === 'user_admin_01' ||
+        u.email === 'mamuntv01980@gmail.com' ||
+        u.email === 'admin@tutorhat.com'
     );
     saveDb(db);
     res.json({ success: true, message: 'All non-admin requests, jobs, applications, tutors, and related records wiped cleanly.' });
   });
 
   // 3. Guardian Tuition Requests
-  app.get('/api/requests', (req: Request, res: Response) => {
+  app.get('/api/requests', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
     res.json({ success: true, requests: db.requests });
   });
@@ -189,21 +306,21 @@ async function startServer() {
     const db = loadDb();
     const newReq = {
       ...req.body,
-      id: req.body.id || `REQ-${Date.now().toString().slice(-6)}`,
-      status: req.body.status || 'pending', // Starts as pending for Admin review
+      id: req.body.id || `req_${Date.now()}`,
+      status: 'pending',
       createdAt: req.body.createdAt || new Date().toISOString()
     };
     const existingIdx = db.requests.findIndex(r => r.id === newReq.id);
-    if (existingIdx >= 0) {
+    if (existingIdx >= 0 && isAdminAuthorized(req)) {
       db.requests[existingIdx] = { ...db.requests[existingIdx], ...newReq };
-    } else {
+    } else if (existingIdx < 0) {
       db.requests = [newReq, ...db.requests];
     }
     saveDb(db);
     res.json({ success: true, request: newReq });
   });
 
-  app.put('/api/requests/:id', (req: Request, res: Response) => {
+  app.put('/api/requests/:id', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
     const { id } = req.params;
     let updatedReq: any = null;
@@ -215,7 +332,6 @@ async function startServer() {
       return r;
     });
 
-    // If converted to live job, add to jobs collection
     if (req.body.status === 'converted_to_job' && req.body.createdJob) {
       const existingJobIdx = db.jobs.findIndex(j => j.id === req.body.createdJob.id);
       if (existingJobIdx >= 0) {
@@ -229,7 +345,7 @@ async function startServer() {
     res.json({ success: true, request: updatedReq });
   });
 
-  app.delete('/api/requests/:id', (req: Request, res: Response) => {
+  app.delete('/api/requests/:id', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
     const { id } = req.params;
     const linkedJobIds = (db.jobs || []).filter(j => j.guardianRequestId === id).map(j => j.id);
@@ -241,35 +357,48 @@ async function startServer() {
       db.confirmations = (db.confirmations || []).filter(c => !linkedJobIds.includes(c.jobId));
     }
     saveDb(db);
-    res.json({ success: true, message: `Request ${id} and ${linkedJobIds.length} linked job(s) deleted` });
+    res.json({ success: true, message: `Request ${id} deleted` });
   });
 
-  // 4. Tutor Profiles & CV Registrations
+  // 4. Tutor Profiles (public sees sanitized verified only; admin sees full)
   app.get('/api/tutors', (req: Request, res: Response) => {
     const db = loadDb();
-    res.json({ success: true, tutors: db.tutors });
+    if (isAdminAuthorized(req)) {
+      return res.json({ success: true, tutors: db.tutors });
+    }
+    return res.json({
+      success: true,
+      tutors: (db.tutors || [])
+        .filter((t: any) => t.verificationStatus === 'verified')
+        .map(sanitizePublicTutor)
+    });
   });
 
   app.post('/api/tutors', (req: Request, res: Response) => {
     const db = loadDb();
+    const isAdmin = isAdminAuthorized(req);
     const newTutor = {
       ...req.body,
       id: req.body.id || `tut_${Date.now()}`,
-      verificationStatus: req.body.verificationStatus || 'pending', // Starts as pending approval
+      verificationStatus: isAdmin ? (req.body.verificationStatus || 'draft') : 'pending',
       createdAt: req.body.createdAt || new Date().toISOString()
     };
-    // Upsert tutor
-    const existingIdx = db.tutors.findIndex(t => t.id === newTutor.id || t.userId === newTutor.userId);
+    const existingIdx = db.tutors.findIndex(t => t.id === newTutor.id);
     if (existingIdx >= 0) {
+      if (!isAdmin) {
+        delete newTutor.verificationStatus;
+        delete newTutor.trustScore;
+        delete newTutor.badgeLevel;
+      }
       db.tutors[existingIdx] = { ...db.tutors[existingIdx], ...newTutor };
     } else {
       db.tutors = [newTutor, ...db.tutors];
     }
     saveDb(db);
-    res.json({ success: true, tutor: newTutor });
+    res.json({ success: true, tutor: sanitizePublicTutor(newTutor) });
   });
 
-  app.put('/api/tutors/:id', (req: Request, res: Response) => {
+  app.put('/api/tutors/:id', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
     const { id } = req.params;
     let updatedTutor: any = null;
@@ -284,7 +413,7 @@ async function startServer() {
     res.json({ success: true, tutor: updatedTutor });
   });
 
-  app.delete('/api/tutors/:id', (req: Request, res: Response) => {
+  app.delete('/api/tutors/:id', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
     const { id } = req.params;
     const targetTutor = (db.tutors || []).find(t => t.id === id);
@@ -322,16 +451,22 @@ async function startServer() {
     });
 
     saveDb(db);
-    res.json({ success: true, message: `Tutor ${id} and all linked records deleted` });
+    res.json({ success: true, message: `Tutor ${id} deleted` });
   });
 
-  // 5. Tuition Jobs (Circulars)
+  // 5. Tuition Jobs
   app.get('/api/jobs', (req: Request, res: Response) => {
     const db = loadDb();
-    res.json({ success: true, jobs: db.jobs });
+    if (isAdminAuthorized(req)) {
+      return res.json({ success: true, jobs: db.jobs });
+    }
+    return res.json({
+      success: true,
+      jobs: (db.jobs || []).filter((j: any) => j.status === 'published')
+    });
   });
 
-  app.post('/api/jobs', (req: Request, res: Response) => {
+  app.post('/api/jobs', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
     const newJob = {
       ...req.body,
@@ -345,7 +480,7 @@ async function startServer() {
     res.json({ success: true, job: newJob });
   });
 
-  app.put('/api/jobs/:id', (req: Request, res: Response) => {
+  app.put('/api/jobs/:id', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
     const { id } = req.params;
     let updatedJob: any = null;
@@ -360,7 +495,7 @@ async function startServer() {
     res.json({ success: true, job: updatedJob });
   });
 
-  app.delete('/api/jobs/:id', (req: Request, res: Response) => {
+  app.delete('/api/jobs/:id', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
     const { id } = req.params;
     const targetJob = (db.jobs || []).find(j => j.id === id);
@@ -376,11 +511,11 @@ async function startServer() {
       );
     }
     saveDb(db);
-    res.json({ success: true, message: `Job ${id} and linked records deleted` });
+    res.json({ success: true, message: `Job ${id} deleted` });
   });
 
   // 6. Tutor Job Applications
-  app.get('/api/applications', (req: Request, res: Response) => {
+  app.get('/api/applications', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
     res.json({ success: true, applications: db.applications });
   });
@@ -394,7 +529,6 @@ async function startServer() {
       appliedAt: req.body.appliedAt || new Date().toISOString()
     };
     db.applications = [newApp, ...db.applications];
-    // Increment job applications count
     db.jobs = db.jobs.map(j => {
       if (j.id === newApp.jobId) {
         return { ...j, totalApplications: (j.totalApplications || 0) + 1 };
@@ -405,7 +539,7 @@ async function startServer() {
     res.json({ success: true, application: newApp });
   });
 
-  app.put('/api/applications/:id', (req: Request, res: Response) => {
+  app.put('/api/applications/:id', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
     const { id } = req.params;
     let updatedApp: any = null;
@@ -420,7 +554,7 @@ async function startServer() {
     res.json({ success: true, application: updatedApp });
   });
 
-  app.delete('/api/applications/:id', (req: Request, res: Response) => {
+  app.delete('/api/applications/:id', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
     const { id } = req.params;
     const targetApp = db.applications.find(a => a.id === id);
@@ -437,31 +571,39 @@ async function startServer() {
     res.json({ success: true, message: `Application ${id} deleted` });
   });
 
-  // 7. Users Management
-  app.get('/api/users', (req: Request, res: Response) => {
+  // 7. Users Management (Sanitized, no password hashes ever returned; role elevation blocked)
+  app.get('/api/users', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
-    res.json({ success: true, users: db.users });
+    res.json({ success: true, users: (db.users || []).map(sanitizeUser) });
   });
 
   app.post('/api/users', (req: Request, res: Response) => {
     const db = loadDb();
+    const safeRole = req.body.role === 'tutor' ? 'tutor' : 'guardian';
+    if (req.body.role === 'admin' && !isAdminAuthorized(req)) {
+      return res.status(403).json({ success: false, message: 'Forbidden role assignment.' });
+    }
     const newUser = {
       ...req.body,
+      role: req.body.role === 'admin' ? 'admin' : safeRole,
       id: req.body.id || `user_${Date.now()}`,
       status: req.body.status || 'active',
       createdAt: req.body.createdAt || new Date().toISOString()
     };
-    const existingIdx = db.users.findIndex(u => u.id === newUser.id || (u.phone && u.phone === newUser.phone) || (u.email && u.email === newUser.email));
+    const existingIdx = db.users.findIndex(u => u.id === newUser.id);
     if (existingIdx >= 0) {
+      if (db.users[existingIdx].role !== 'admin' && newUser.role === 'admin') {
+        newUser.role = db.users[existingIdx].role;
+      }
       db.users[existingIdx] = { ...db.users[existingIdx], ...newUser };
     } else {
       db.users.push(newUser);
     }
     saveDb(db);
-    res.json({ success: true, user: newUser });
+    res.json({ success: true, user: sanitizeUser(newUser) });
   });
 
-  app.delete('/api/users/:id', (req: Request, res: Response) => {
+  app.delete('/api/users/:id', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
     const { id } = req.params;
     const linkedReqIds = (db.requests || []).filter(r => r.guardianId === id).map(r => r.id);
@@ -495,110 +637,154 @@ async function startServer() {
     db.certificates = (db.certificates || []).filter(c => !linkedTutorIds.includes(c.tutorId));
 
     saveDb(db);
-    res.json({ success: true, message: `User ${id} and all linked records deleted` });
+    res.json({ success: true, message: `User ${id} deleted` });
   });
 
-  app.delete('/api/demos/:id', (req: Request, res: Response) => {
+  app.delete('/api/demos/:id', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
-    const { id } = req.params;
-    db.demos = (db.demos || []).filter(d => d.id !== id);
+    db.demos = (db.demos || []).filter(d => d.id !== req.params.id);
     saveDb(db);
-    res.json({ success: true, message: `Demo ${id} deleted` });
+    res.json({ success: true });
   });
 
-  app.delete('/api/confirmations/:id', (req: Request, res: Response) => {
+  app.delete('/api/confirmations/:id', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
-    const { id } = req.params;
-    db.confirmations = (db.confirmations || []).filter(c => c.id !== id);
+    db.confirmations = (db.confirmations || []).filter(c => c.id !== req.params.id);
     saveDb(db);
-    res.json({ success: true, message: `Confirmation ${id} deleted` });
+    res.json({ success: true });
   });
 
-  app.delete('/api/payments/:id', (req: Request, res: Response) => {
+  app.delete('/api/payments/:id', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
-    const { id } = req.params;
-    db.payments = (db.payments || []).filter(p => p.id !== id);
+    db.payments = (db.payments || []).filter(p => p.id !== req.params.id);
     saveDb(db);
-    res.json({ success: true, message: `Payment ${id} deleted` });
+    res.json({ success: true });
   });
 
-  app.delete('/api/certificates/:id', (req: Request, res: Response) => {
+  app.delete('/api/certificates/:id', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
-    const { id } = req.params;
-    db.certificates = (db.certificates || []).filter(c => c.id !== id);
+    db.certificates = (db.certificates || []).filter(c => c.id !== req.params.id);
     saveDb(db);
-    res.json({ success: true, message: `Certificate ${id} deleted` });
+    res.json({ success: true });
   });
 
-  app.delete('/api/reviews/:id', (req: Request, res: Response) => {
+  app.delete('/api/reviews/:id', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
-    const { id } = req.params;
-    db.reviews = (db.reviews || []).filter(r => r.id !== id);
+    db.reviews = (db.reviews || []).filter(r => r.id !== req.params.id);
     saveDb(db);
-    res.json({ success: true, message: `Review ${id} deleted` });
+    res.json({ success: true });
   });
 
-  // 8. Admin Security & Login from Any Mobile Phone
+  // 8. Hardened Admin Verification (Salted SHA-256 + Timing-Safe Comparison + Rate Limiting; zero backdoors)
   app.post('/api/admin/verify', (req: Request, res: Response) => {
-    const { identifier, password, pin } = req.body;
+    const ip = req.ip || 'local';
+    const rate = ADMIN_AUTH_FAILURES.get(ip);
+    if (rate && rate.lockUntil > Date.now()) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many failed attempts. Please wait 15 minutes or use Google Sign-In.'
+      });
+    }
+
+    const { identifier, password, pin } = req.body || {};
     const db = loadDb();
-    const sec = db.adminSecurity || {};
+    const sec = db.adminSecurity || ({} as any);
+    const salt = sec.adminPinSalt || DEFAULT_SALT;
 
-    const normId = (identifier || '').trim().toLowerCase();
+    const normId = String(identifier || '').trim().toLowerCase();
     const cleanDigits = normId.replace(/[^0-9]/g, '');
-
     const validIds = [
       (sec.primaryAdminPhone || '').toLowerCase(),
       (sec.primaryAdminEmail || '').toLowerCase(),
       '01752617360',
       '8801752617360',
-      'admin@tutorhat.com',
-      'admin'
+      'mamuntv01980@gmail.com',
+      'admin@tutorhat.com'
     ];
 
-    const isIdValid = !normId || normId === 'admin' || validIds.some(v => {
-      if (!v) return false;
-      const vClean = v.replace(/[^0-9]/g, '');
-      return normId === v || (cleanDigits.length >= 10 && vClean.endsWith(cleanDigits.slice(-10)));
-    });
+    const isIdValid = Boolean(
+      normId &&
+      validIds.some(v => {
+        if (!v) return false;
+        const vClean = v.replace(/[^0-9]/g, '');
+        return normId === v || (cleanDigits.length >= 10 && vClean.endsWith(cleanDigits.slice(-10)));
+      })
+    );
 
-    // If PIN verification
-    if (pin) {
-      const pinStr = String(pin).trim();
-      if (pinStr === '5078' || pinStr === '2026' || pinStr === '1234' || (sec.adminPinHash && pinStr.length === 4)) {
-        return res.json({ success: true, adminId: 'user_admin_01' });
+    const configuredPassHash = sec.adminPasswordHash || process.env.ADMIN_PASSWORD_HASH || '';
+    const configuredPinHash = sec.adminPinHash || process.env.ADMIN_PIN_HASH || '';
+
+    let secretMatched = false;
+    const inputPass = String(password || '').trim();
+    const inputPin = String(pin || '').trim();
+
+    if (inputPass && configuredPassHash.length >= 32) {
+      const candidateHash = hashSha256(inputPass, salt);
+      if (timingSafeHexMatch(candidateHash, configuredPassHash)) {
+        secretMatched = true;
       }
     }
 
-    // Password verification
-    const inputPass = (password || '').trim();
-    // 1. Check configured custom password (plaintext or exact match)
-    const isCustomMatch = Boolean(sec.adminPasswordHash && inputPass === sec.adminPasswordHash);
-    // 2. Standard default fallback passwords
-    const isDefault = inputPass === '5078' || inputPass === 'Admin@2026#Secure' || inputPass === '2026' || inputPass === 'admin123' || inputPass === 'admin' || inputPass === 'admin1234';
+    const pinCandidate = inputPin || (/^\d{4}$/.test(inputPass) ? inputPass : '');
+    if (!secretMatched && /^\d{4}$/.test(pinCandidate) && configuredPinHash.length >= 32) {
+      const candidatePinHash = hashSha256(pinCandidate, salt);
+      if (timingSafeHexMatch(candidatePinHash, configuredPinHash)) {
+        secretMatched = true;
+      }
+    }
 
-    if (isIdValid && (isCustomMatch || isDefault)) {
+    if (isIdValid && secretMatched) {
+      ADMIN_AUTH_FAILURES.delete(ip);
+      const token = `adm_${crypto.randomBytes(24).toString('hex')}`;
+      ACTIVE_ADMIN_TOKENS.set(token, {
+        adminId: 'user_admin_01',
+        expiresAt: Date.now() + 24 * 60 * 60 * 1000
+      });
       return res.json({
         success: true,
         adminId: 'user_admin_01',
+        token,
         message: 'Admin authentication verified successfully.'
       });
     }
 
+    const nextCount = (rate?.count || 0) + 1;
+    ADMIN_AUTH_FAILURES.set(ip, {
+      count: nextCount,
+      lockUntil: nextCount >= 5 ? Date.now() + 15 * 60 * 1000 : 0
+    });
+
     return res.status(401).json({
       success: false,
-      message: 'ভুল মোবাইল নম্বর/ইমেইল অথবা পাসওয়ার্ড। অনুগ্রহ করে সঠিক তথ্য দিন।'
+      message: 'সঠিক অ্যাডমিন ইমেইল/নম্বর বা পাসওয়ার্ড/PIN দিন।'
     });
   });
 
-  app.post('/api/admin/security', (req: Request, res: Response) => {
+  app.post('/api/admin/security', requireAdminMiddleware, (req: Request, res: Response) => {
     const db = loadDb();
+    const {
+      primaryAdminPhone,
+      primaryAdminEmail,
+      adminPasswordHash,
+      adminPinHash,
+      adminPinSalt,
+      twoFactorEnabled
+    } = req.body || {};
+
     db.adminSecurity = {
       ...db.adminSecurity,
-      ...req.body
+      ...(primaryAdminPhone ? { primaryAdminPhone } : {}),
+      ...(primaryAdminEmail ? { primaryAdminEmail } : {}),
+      ...(adminPasswordHash && String(adminPasswordHash).length >= 32 ? { adminPasswordHash } : {}),
+      ...(adminPinHash && String(adminPinHash).length >= 32 ? { adminPinHash } : {}),
+      ...(adminPinSalt ? { adminPinSalt } : {}),
+      ...(typeof twoFactorEnabled === 'boolean' ? { twoFactorEnabled } : {})
     };
     saveDb(db);
-    res.json({ success: true, adminSecurity: db.adminSecurity });
+    res.json({
+      success: true,
+      configured: Boolean(db.adminSecurity.adminPasswordHash || db.adminSecurity.adminPinHash)
+    });
   });
 
   // ==========================================
@@ -612,14 +798,17 @@ async function startServer() {
     });
   } else {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : undefined
+      },
       appType: 'spa'
     });
     app.use(vite.middlewares);
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`> TutorHat Full-Stack Server running on http://0.0.0.0:${PORT}`);
+    console.log(`> TutorHat Server running on http://0.0.0.0:${PORT}`);
   });
 }
 

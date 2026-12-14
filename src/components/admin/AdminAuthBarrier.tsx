@@ -1,41 +1,36 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ShieldAlert,
   Fingerprint,
-  KeyRound,
   AlertTriangle,
   CheckCircle2,
   Clock,
   X,
   LogIn,
   Mail,
-  Phone,
-  Sparkles,
   Lock,
   Eye,
   EyeOff,
   ArrowLeft,
-  RefreshCw,
   ShieldCheck,
-  Send
+  KeyRound
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { store } from '../../services/store';
 import {
-  hashPassword,
-  hashPin,
-  verifyAdminPin,
   verifyAdminPassword,
   getLockoutState,
   recordFailedAttempt,
   resetFailedAttempts,
   createAdminSession,
   verifyWebAuthnBiometric,
-  generateAdminOtp,
-  verifyAdminOtp,
-  DEFAULT_ADMIN_PASSWORD,
-  DEFAULT_ADMIN_PHONE,
-  MAX_PIN_ATTEMPTS
+  signInAdminWithGoogle,
+  signInAdminWithFirebaseEmail,
+  sendAdminPasswordResetEmail,
+  isAuthorizedAdminEmail,
+  setAdminServerToken,
+  PRIMARY_OWNER_ADMIN_EMAIL,
+  DEFAULT_ADMIN_PHONE
 } from '../../services/adminAuth';
 
 interface AdminAuthBarrierProps {
@@ -49,59 +44,37 @@ export const AdminAuthBarrier: React.FC<AdminAuthBarrierProps> = ({
   onCancel,
   isModal = false
 }) => {
-  const { loginAs, settings, language, navigateTo } = useApp();
+  const { loginAs, settings, navigateTo } = useApp();
 
-  // Mode: 'login' | 'forgot_password' | 'set_new_password' | 'set_new_pin'
-  const [authView, setAuthView] = useState<'login' | 'forgot_password' | 'set_new_password' | 'set_new_pin'>('login');
+  // Mode: 'login' | 'forgot_password'
+  const [authView, setAuthView] = useState<'login' | 'forgot_password'>('login');
 
-  // --- LOGIN CREDENTIALS ---
   const registeredPhone = settings.adminSecurity?.primaryAdminPhone || DEFAULT_ADMIN_PHONE;
-  const registeredEmail = settings.adminSecurity?.primaryAdminEmail || 'admin@tutorhat.com';
+  const registeredEmail = settings.adminSecurity?.primaryAdminEmail || PRIMARY_OWNER_ADMIN_EMAIL;
 
-  const [identifier, setIdentifier] = useState<string>(registeredPhone);
+  const [identifier, setIdentifier] = useState<string>(PRIMARY_OWNER_ADMIN_EMAIL);
   const [password, setPassword] = useState<string>('');
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [loginError, setLoginError] = useState<string>('');
   const [isVerifying, setIsVerifying] = useState<boolean>(false);
+  const [isGoogleLoading, setIsGoogleLoading] = useState<boolean>(false);
   const [authSuccess, setAuthSuccess] = useState<boolean>(false);
   const [successMessage, setSuccessMessage] = useState<string>('');
 
-  // Lockout & Rate Limit State
   const [lockout, setLockout] = useState(getLockoutState());
-
-  // Biometric login toggle if registered
   const hasBiometric = Boolean(settings.adminSecurity?.biometricPasskeyRegistered);
-  const [useBiometric, setUseBiometric] = useState<boolean>(false);
 
-  // --- FORGOT PASSWORD & OTP STATES ---
-  const [otpCode, setOtpCode] = useState<string>('');
-  const [generatedOtpDisplay, setGeneratedOtpDisplay] = useState<string | null>(null);
-  const [otpCountdown, setOtpCountdown] = useState<number>(120);
-  const [otpError, setOtpError] = useState<string>('');
-  const [otpInfoMsg, setOtpInfoMsg] = useState<string>('');
-  const [isSendingOtp, setIsSendingOtp] = useState<boolean>(false);
-
-  // --- NEW PASSWORD STATES ---
-  const [newPassword, setNewPassword] = useState<string>('');
-  const [confirmPassword, setConfirmPassword] = useState<string>('');
-  const [showNewPassword, setShowNewPassword] = useState<boolean>(false);
+  // Forgot password state (Real Firebase Password Reset Email)
+  const [resetEmail, setResetEmail] = useState<string>(PRIMARY_OWNER_ADMIN_EMAIL);
   const [resetError, setResetError] = useState<string>('');
-  const [isSubmittingReset, setIsSubmittingReset] = useState<boolean>(false);
+  const [resetSuccessMsg, setResetSuccessMsg] = useState<string>('');
+  const [isSendingReset, setIsSendingReset] = useState<boolean>(false);
 
-  // --- MANDATORY FIRST-TIME NEW PIN STATES (Requirement 1) ---
-  const [newAdminPin, setNewAdminPin] = useState<string>('');
-  const [confirmAdminPin, setConfirmAdminPin] = useState<string>('');
-  const [showNewPin, setShowNewPin] = useState<boolean>(false);
-  const [pinSetupError, setPinSetupError] = useState<string>('');
-  const [isSubmittingPin, setIsSubmittingPin] = useState<boolean>(false);
-
-  // Countdown timer for lockout
   useEffect(() => {
     let interval: NodeJS.Timeout | null = null;
     if (lockout.isLocked) {
       interval = setInterval(() => {
-        const state = getLockoutState();
-        setLockout(state);
+        setLockout(getLockoutState());
       }, 1000);
     }
     return () => {
@@ -109,59 +82,103 @@ export const AdminAuthBarrier: React.FC<AdminAuthBarrierProps> = ({
     };
   }, [lockout.isLocked]);
 
-  // Countdown timer for OTP
-  useEffect(() => {
-    let timer: NodeJS.Timeout | null = null;
-    if (authView === 'forgot_password' && otpCountdown > 0) {
-      timer = setInterval(() => {
-        setOtpCountdown(prev => (prev > 0 ? prev - 1 : 0));
-      }, 1000);
-    }
-    return () => {
-      if (timer) clearInterval(timer);
-    };
-  }, [authView, otpCountdown]);
-
   const formatCountdown = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
     const secs = seconds % 60;
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
-  // --- 1. HANDLE FACEBOOK-STYLE PASSWORD & PIN LOGIN ---
+  const completeAdminAuth = (
+    method: 'google' | 'firebase_email' | 'password' | 'pin' | 'biometric',
+    message: string,
+    meta?: { email?: string; firebaseUid?: string }
+  ) => {
+    resetFailedAttempts();
+    setLockout(getLockoutState());
+    const existingAdmin = store.getState().users.find(u => u.role === 'admin');
+    const adminId = existingAdmin ? existingAdmin.id : 'user_admin_01';
+
+    createAdminSession(adminId, method, meta);
+    setAuthSuccess(true);
+    setSuccessMessage(message);
+
+    loginAs('admin', adminId);
+    if (onSuccess) {
+      setTimeout(() => {
+        onSuccess(adminId);
+      }, 150);
+    }
+  };
+
+  // --- 1. GOOGLE SIGN-IN FOR AUTHORIZED ADMIN ---
+  const handleGoogleAdminLogin = async () => {
+    if (isGoogleLoading || isVerifying) return;
+    setLoginError('');
+    setResetError('');
+    setIsGoogleLoading(true);
+
+    try {
+      const result = await signInAdminWithGoogle();
+      if (!result.success || !result.user) {
+        setLoginError(result.error || 'Google অ্যাডমিন লগইন সফল হয়নি।');
+        return;
+      }
+
+      completeAdminAuth(
+        'google',
+        `স্বাগতম! ${result.user.email} দিয়ে অ্যাডমিন যাচাই সম্পন্ন হয়েছে। ড্যাশবোর্ড খোলা হচ্ছে...`,
+        {
+          email: result.user.email || undefined,
+          firebaseUid: result.user.uid
+        }
+      );
+    } catch (err: any) {
+      setLoginError(err?.message || 'Google লগইন সম্পন্ন করা যায়নি।');
+    } finally {
+      setIsGoogleLoading(false);
+    }
+  };
+
+  // --- 2. SECURE EMAIL/PHONE + PASSWORD/PIN LOGIN ---
   const handlePasswordLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    const isInitialPinChanged = Boolean(settings.adminSecurity?.initialPinChanged);
     const enteredValue = password.trim();
+    const trimmedIdentifier = identifier.trim();
 
-    if (isVerifying) return;
-
+    if (isVerifying || isGoogleLoading) return;
     setLoginError('');
 
-    if (!identifier.trim()) {
-      setLoginError('অনুগ্রহ করে আপনার অ্যাডমিন মোবাইল নম্বর বা ইমেইল লিখুন।');
+    if (!trimmedIdentifier) {
+      setLoginError('অনুগ্রহ করে আপনার অনুমোদিত অ্যাডমিন Gmail অথবা মোবাইল নম্বর লিখুন।');
       return;
     }
 
     if (!enteredValue) {
-      setLoginError('অনুগ্রহ করে আপনার অ্যাডমিন PIN বা পাসওয়ার্ড লিখুন।');
+      setLoginError('অনুগ্রহ করে আপনার অ্যাডমিন পাসওয়ার্ড অথবা ৪-ডিজিটের PIN লিখুন।');
       return;
     }
 
-    // If initial PIN has already been changed and user tries 5078
-    if (isInitialPinChanged && (enteredValue === '5078' || enteredValue === '2026')) {
-      const updatedLockout = recordFailedAttempt();
-      setLockout(updatedLockout);
-      setLoginError('প্রাথমিক PIN (5078) ইতিমধ্যে পরিবর্তন করা হয়েছে। অনুগ্রহ করে আপনার পরিবর্তিত নতুন ৪-সংখ্যার গোপন PIN ব্যবহার করুন।');
-      return;
-    }
-
-    if (lockout.isLocked && enteredValue !== '5078') return;
+    if (lockout.isLocked) return;
 
     setIsVerifying(true);
 
     try {
-      // 1. Central server-side verification (with 1.5s timeout for instant Netlify/PWA fallback)
+      const normalizedInput = trimmedIdentifier.toLowerCase();
+
+      // A. Try real Firebase Email/Password authentication when authorized admin email is entered
+      if (isAuthorizedAdminEmail(normalizedInput)) {
+        const fbRes = await signInAdminWithFirebaseEmail(normalizedInput, enteredValue);
+        if (fbRes.success && fbRes.user) {
+          completeAdminAuth(
+            'firebase_email',
+            'Firebase অ্যাডমিন যাচাই সফল হয়েছে! ড্যাশবোর্ডে প্রবেশ করানো হচ্ছে...',
+            { email: fbRes.user.email || undefined, firebaseUid: fbRes.user.uid }
+          );
+          return;
+        }
+      }
+
+      // B. Try backend Express verification if running in full-stack Node environment
       let serverVerified = false;
       try {
         const controller = new AbortController();
@@ -169,7 +186,11 @@ export const AdminAuthBarrier: React.FC<AdminAuthBarrierProps> = ({
         const res = await fetch('/api/admin/verify', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ identifier: identifier.trim(), password: enteredValue, pin: enteredValue }),
+          body: JSON.stringify({
+            identifier: trimmedIdentifier,
+            password: enteredValue,
+            pin: /^\d{4}$/.test(enteredValue) ? enteredValue : undefined
+          }),
           signal: controller.signal
         });
         clearTimeout(timeoutId);
@@ -180,80 +201,49 @@ export const AdminAuthBarrier: React.FC<AdminAuthBarrierProps> = ({
             const json = await res.json();
             if (json.success) {
               serverVerified = true;
+              if (typeof json.token === 'string' && json.token) {
+                setAdminServerToken(json.token);
+              }
             }
           }
         }
       } catch {
-        // offline / local fallback (Netlify static)
+        // Static Netlify environment does not expose /api/*
       }
 
-      // 2. Validate credentials against stored adminSecurity
+      // C. Validate against synced salted SHA-256 hashes (zero plaintext fallback)
       const storedPasswordHash = settings.adminSecurity?.adminPasswordHash;
       const storedPinHash = settings.adminSecurity?.adminPinHash;
       const salt = settings.adminSecurity?.adminPinSalt || 'tutorhat_sec_salt_';
 
       const isPasswordValid =
         serverVerified ||
-        (!isInitialPinChanged && (enteredValue === '5078' || enteredValue === '2026')) ||
-        await verifyAdminPassword(
-          enteredValue,
-          storedPasswordHash,
-          storedPinHash,
-          salt,
-          isInitialPinChanged
-        );
+        (await verifyAdminPassword(enteredValue, storedPasswordHash, storedPinHash, salt));
 
-      // Verify identifier matches registered admin phone or email
-      const normalizedInput = identifier.trim().toLowerCase();
       const normalizedPhone = registeredPhone.toLowerCase();
       const normalizedEmail = registeredEmail.toLowerCase();
       const isIdentifierValid =
         serverVerified ||
-        (!isInitialPinChanged && (enteredValue === '5078' || enteredValue === '2026')) ||
         normalizedInput === normalizedPhone ||
         normalizedInput === normalizedEmail ||
-        normalizedInput === 'admin' ||
-        normalizedInput === 'admin@tutorhat.com' ||
-        normalizedInput === '01752617360';
+        isAuthorizedAdminEmail(normalizedInput);
 
       if (serverVerified || (isPasswordValid && isIdentifierValid)) {
-        // Requirement 1: If logging in using initial PIN (5078), mandate setting a new secure PIN!
-        if (!isInitialPinChanged && (enteredValue === '5078' || enteredValue === '2026' || !storedPinHash)) {
-          resetFailedAttempts();
-          setLockout(getLockoutState());
-          setAuthView('set_new_pin');
-          setPinSetupError('');
-          return;
-        }
-
-        // Success: Clear any previous lockouts
-        resetFailedAttempts();
-        setLockout(getLockoutState());
-        const existingAdmin = store.getState().users.find(u => u.role === 'admin');
-        const adminId = existingAdmin ? existingAdmin.id : 'user_admin_01';
-
-        createAdminSession(adminId, 'password');
-        setAuthSuccess(true);
-        setSuccessMessage('PIN ও পাসওয়ার্ড যাচাই সফল হয়েছে! অ্যাডমিন ড্যাশবোর্ডে প্রবেশ করানো হচ্ছে...');
-
-        loginAs('admin', adminId);
-        if (onSuccess) {
-          setTimeout(() => {
-            onSuccess(adminId);
-          }, 120);
-        }
+        completeAdminAuth(
+          /^\d{4}$/.test(enteredValue) ? 'pin' : 'password',
+          'অ্যাডমিন যাচাই সফল হয়েছে! ড্যাশবোর্ডে প্রবেশ করানো হচ্ছে...'
+        );
       } else {
-        // Record failed attempt
         const updatedLockout = recordFailedAttempt();
         setLockout(updatedLockout);
 
         if (updatedLockout.isLocked) {
           setLoginError(
-            `ভুল PIN/পাসওয়ার্ড! ৫ বার ভুল করার কারণে অ্যাডমিন অ্যাক্সেস ১৫ মিনিটের জন্য সাময়িক লকআউট করা হয়েছে।`
+            'পরপর ৫ বার ভুল করার কারণে অ্যাডমিন অ্যাক্সেস ১৫ মিনিটের জন্য সাময়িক লকআউট করা হয়েছে। পাসওয়ার্ড ভুলে গেলে Google দিয়ে লগইন করুন।'
           );
         } else {
           setLoginError(
-            `PIN বা পাসওয়ার্ড সঠিক নয়! আর মাত্র ${updatedLockout.attemptsRemaining} বার চেষ্টা করতে পারবেন।`
+            `সঠিক অ্যাডমিন পাসওয়ার্ড/PIN মেলেনি! আর ${updatedLockout.attemptsRemaining} বার চেষ্টা করতে পারবেন — অথবা নিচে "Sign in with Google" ব্যবহার করুন।`
           );
         }
       }
@@ -264,86 +254,7 @@ export const AdminAuthBarrier: React.FC<AdminAuthBarrierProps> = ({
     }
   };
 
-  // --- MANDATORY FIRST-TIME PIN CONFIGURATION SUBMIT (Requirement 1) ---
-  const handleSetNewPinSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setPinSetupError('');
-
-    const pin = newAdminPin.trim();
-    const confirmPin = confirmAdminPin.trim();
-
-    if (!/^\d{4}$/.test(pin)) {
-      setPinSetupError('নতুন PIN অবশ্যই ঠিক ৪ সংখ্যার (৪টি ডিজিট) হতে হবে।');
-      return;
-    }
-
-    if (pin === '5078' || pin === '2026') {
-      setPinSetupError('নতুন PIN প্রাথমিক PIN (5078)-এর সমান হতে পারবে না। ভিন্ন একটি ৪-সংখ্যার গোপন PIN দিন।');
-      return;
-    }
-
-    if (pin === '0000' || pin === '1234' || pin === '1111') {
-      setPinSetupError('অনুগ্রহ করে আরো নিরাপদ ও শক্তিশালী PIN নির্ধারণ করুন।');
-      return;
-    }
-
-    if (pin !== confirmPin) {
-      setPinSetupError('নতুন PIN এবং কনফার্ম PIN মেলেনি!');
-      return;
-    }
-
-    setIsSubmittingPin(true);
-
-    try {
-      const salt = settings.adminSecurity?.adminPinSalt || 'tutorhat_sec_salt_';
-      const hashedPin = await hashPin(pin, salt);
-
-      // Save SHA-256 salted hash in adminSecurity (Plaintext PIN is NEVER saved in code or DB!)
-      store.updateSettings({
-        adminSecurity: {
-          ...(settings.adminSecurity || {}),
-          adminPinHash: hashedPin,
-          adminPasswordHash: hashedPin,
-          adminPinSalt: salt,
-          initialPinChanged: true,
-          adminAccountConfigured: true,
-          primaryAdminPhone: registeredPhone
-        }
-      });
-
-      // Sync to backend /api/admin/security
-      fetch('/api/admin/security', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          adminPinHash: hashedPin,
-          adminPasswordHash: hashedPin,
-          adminPinSalt: salt,
-          initialPinChanged: true,
-          primaryAdminPhone: registeredPhone
-        })
-      }).catch(() => {});
-
-      resetFailedAttempts();
-      const existingAdmin = store.getState().users.find(u => u.role === 'admin');
-      const adminId = existingAdmin ? existingAdmin.id : 'user_admin_01';
-
-      createAdminSession(adminId, 'pin');
-      setAuthSuccess(true);
-      setSuccessMessage('🎉 নতুন অ্যাডমিন PIN সফলভাবে সংরক্ষিত হয়েছে! ড্যাশবোর্ডে প্রবেশ করানো হচ্ছে...');
-
-      setTimeout(() => {
-        loginAs('admin', adminId);
-        if (onSuccess) onSuccess(adminId);
-      }, 700);
-    } catch {
-      setPinSetupError('PIN সংরক্ষণ করার সময় ত্রুটি হয়েছে।');
-    } finally {
-      setIsSubmittingPin(false);
-    }
-  };
-
-  // --- 2. HANDLE BIOMETRIC LOGIN ---
+  // --- 3. HANDLE BIOMETRIC LOGIN ---
   const handleBiometricAuth = async () => {
     if (isVerifying || lockout.isLocked) return;
 
@@ -355,122 +266,35 @@ export const AdminAuthBarrier: React.FC<AdminAuthBarrierProps> = ({
       const result = await verifyWebAuthnBiometric(credId);
 
       if (result.success) {
-        resetFailedAttempts();
-        const existingAdmin = store.getState().users.find(u => u.role === 'admin');
-        const adminId = existingAdmin ? existingAdmin.id : 'user_admin_01';
-
-        createAdminSession(adminId, 'biometric');
-        setAuthSuccess(true);
-        setSuccessMessage('বায়োমেট্রিক যাচাই সফল! ড্যাশবোর্ডে প্রবেশ করানো হচ্ছে...');
-
-        setTimeout(() => {
-          loginAs('admin', adminId);
-          if (onSuccess) onSuccess(adminId);
-        }, 600);
+        completeAdminAuth('biometric', 'বায়োমেট্রিক যাচাই সফল! ড্যাশবোর্ডে প্রবেশ করানো হচ্ছে...');
       } else {
-        setLoginError(result.error || 'বায়োমেট্রিক স্ক্যান ব্যর্থ হয়েছে। পাসওয়ার্ড দিয়ে লগইন করুন।');
+        setLoginError(result.error || 'বায়োমেট্রিক স্ক্যান ব্যর্থ হয়েছে। Google বা পাসওয়ার্ড ব্যবহার করুন।');
       }
     } catch {
-      setLoginError('বায়োমেট্রিক অথেন্টিকেশন সম্পন্ন করা যায়নি। পাসওয়ার্ড দিয়ে প্রবেশ করুন।');
+      setLoginError('বায়োমেট্রিক অথেন্টিকেশন সম্পন্ন করা যায়নি।');
     } finally {
       setIsVerifying(false);
     }
   };
 
-  // --- 3. HANDLE FORGOT PASSWORD: SEND OTP ---
-  const handleRequestOtp = () => {
-    setIsSendingOtp(true);
-    setOtpError('');
-
-    try {
-      const result = generateAdminOtp(registeredPhone);
-      setGeneratedOtpDisplay(result.otp);
-      setOtpCountdown(120);
-      setOtpInfoMsg(`নিবন্ধিত নম্বর ${registeredPhone}-এর জন্য ভেরিফিকেশন কোড জেনারেট করা হয়েছে।`);
-    } catch {
-      setOtpError('ওটিপি কোড তৈরিতে সমস্যা হয়েছে।');
-    } finally {
-      setIsSendingOtp(false);
-    }
-  };
-
-  const handleStartForgotPassword = () => {
-    setAuthView('forgot_password');
-    setOtpError('');
-    setLoginError('');
-    handleRequestOtp();
-  };
-
-  // --- 4. VERIFY OTP ---
-  const handleVerifyOtpSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    setOtpError('');
-
-    if (!otpCode.trim() || otpCode.trim().length !== 6) {
-      setOtpError('অনুগ্রহ করে সঠিক ৬-সংখ্যার ওটিপি কোডটি লিখুন।');
-      return;
-    }
-
-    const verification = verifyAdminOtp(otpCode.trim());
-    if (verification.success) {
-      setAuthView('set_new_password');
-      setResetError('');
-    } else {
-      setOtpError(verification.error || 'ভুল ওটিপি কোড! অনুগ্রহ করে পুনরায় চেষ্টা করুন।');
-    }
-  };
-
-  // --- 5. SET NEW PASSWORD ---
-  const handleSetNewPasswordSubmit = async (e: React.FormEvent) => {
+  // --- 4. REAL FIREBASE PASSWORD RESET EMAIL ---
+  const handleSendResetEmail = async (e: React.FormEvent) => {
     e.preventDefault();
     setResetError('');
-
-    const p = newPassword.trim();
-    const cp = confirmPassword.trim();
-
-    if (p.length < 6) {
-      setResetError('পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
-      return;
-    }
-
-    if (p !== cp) {
-      setResetError('পাসওয়ার্ড এবং কনফার্ম পাসওয়ার্ড মেলেনি!');
-      return;
-    }
-
-    setIsSubmittingReset(true);
+    setResetSuccessMsg('');
+    setIsSendingReset(true);
 
     try {
-      const salt = 'tutorhat_sec_salt_';
-      const newHash = await hashPassword(p, salt);
-
-      // Save new password hash in adminSecurity
-      store.updateSettings({
-        adminSecurity: {
-          ...(settings.adminSecurity || {}),
-          adminPasswordHash: newHash,
-          adminPinSalt: salt,
-          adminAccountConfigured: true,
-          primaryAdminPhone: registeredPhone
-        }
-      });
-
-      resetFailedAttempts();
-      const existingAdmin = store.getState().users.find(u => u.role === 'admin');
-      const adminId = existingAdmin ? existingAdmin.id : 'user_admin_01';
-
-      createAdminSession(adminId, 'pin');
-      setAuthSuccess(true);
-      setSuccessMessage('🎉 নতুন অ্যাডমিন পাসওয়ার্ড সফলভাবে সংরক্ষিত হয়েছে! ড্যাশবোর্ডে প্রবেশ করানো হচ্ছে...');
-
-      setTimeout(() => {
-        loginAs('admin', adminId);
-        if (onSuccess) onSuccess(adminId);
-      }, 700);
+      const result = await sendAdminPasswordResetEmail(resetEmail);
+      if (result.success) {
+        setResetSuccessMsg(result.message);
+      } else {
+        setResetError(result.message);
+      }
     } catch {
-      setResetError('পাসওয়ার্ড সংরক্ষণ করার সময় সমস্যা হয়েছে।');
+      setResetError('পাসওয়ার্ড রিসেট ইমেইল পাঠাতে সমস্যা হয়েছে।');
     } finally {
-      setIsSubmittingReset(false);
+      setIsSendingReset(false);
     }
   };
 
@@ -481,8 +305,7 @@ export const AdminAuthBarrier: React.FC<AdminAuthBarrierProps> = ({
       }`}
     >
       <div className="bg-white rounded-3xl border border-slate-200/90 shadow-2xl overflow-hidden">
-        
-        {/* Header Banner - Facebook/Portal Style */}
+        {/* Header Banner */}
         <div className="bg-gradient-to-r from-blue-950 via-slate-900 to-indigo-950 px-6 py-5 text-white relative">
           {isModal && onCancel && (
             <button
@@ -505,17 +328,13 @@ export const AdminAuthBarrier: React.FC<AdminAuthBarrierProps> = ({
                   TutorHat Admin Access
                 </h3>
                 <span className="text-[10px] bg-amber-400/20 text-amber-300 font-mono font-bold px-2 py-0.5 rounded-full border border-amber-400/30">
-                  Protected
+                  Verified Auth
                 </span>
               </div>
               <p className="text-xs text-slate-300 mt-0.5">
                 {authView === 'login'
                   ? 'নিরাপদ অ্যাডমিন পোর্টাল লগইন'
-                  : authView === 'forgot_password'
-                  ? 'নিবন্ধিত মোবাইল ওটিপি পরিচয় যাচাই'
-                  : authView === 'set_new_pin'
-                  ? 'নতুন নিরাপদ ৪-সংখ্যার PIN নির্ধারণ'
-                  : 'নতুন অ্যাডমিন পাসওয়ার্ড নির্ধারণ'}
+                  : 'ইমেইল রিসেট ও Google রিকভারি'}
               </p>
             </div>
           </div>
@@ -524,154 +343,181 @@ export const AdminAuthBarrier: React.FC<AdminAuthBarrierProps> = ({
         {/* Success Indicator */}
         {authSuccess && (
           <div className="p-6">
-            <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-300 text-emerald-900 flex items-center gap-3 animate-fade-in shadow-xs">
+            <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-300 text-emerald-900 flex items-center gap-3 shadow-xs">
               <CheckCircle2 className="w-7 h-7 text-emerald-600 shrink-0" />
               <div>
-                <p className="font-bold text-sm">সফল হয়েছে!</p>
+                <p className="font-bold text-sm">লগইন সফল হয়েছে!</p>
                 <p className="text-xs text-emerald-700 mt-0.5">{successMessage}</p>
               </div>
             </div>
           </div>
         )}
 
-        {/* ========================================================================= */}
-        {/* VIEW 1: DEDICATED FACEBOOK-STYLE PASSWORD LOGIN (NO PUBLIC CREATE TAB)     */}
-        {/* ========================================================================= */}
+        {/* VIEW 1: LOGIN */}
         {!authSuccess && authView === 'login' && (
           <div className="p-6 sm:p-7 space-y-4">
-            
-            {/* Lockout Warning Banner */}
             {lockout.isLocked && (
-              <div className="p-4 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 space-y-2 animate-pulse">
+              <div className="p-4 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 space-y-2">
                 <div className="flex items-center gap-2 font-bold text-xs">
                   <Clock className="w-4 h-4 text-rose-600 shrink-0" />
                   <span>সাময়িক নিরাপত্তা লকআউট সক্রিয়!</span>
                 </div>
                 <p className="text-[11px] text-rose-700 leading-relaxed">
-                  পরপর ৫ বার ভুল পাসওয়ার্ড দেয়ার কারণে অ্যাডমিন অ্যাক্সেস ব্লক করা হয়েছে। পুনরায় চেষ্টা করার আগে অপেক্ষা করুন:
+                  পরপর ৫ বার ভুল পাসওয়ার্ড দেয়ার কারণে স্থানীয় পাসওয়ার্ড প্রচেষ্টা ব্লক করা হয়েছে। নিচের Google সাইন-ইন ব্যবহার করুন অথবা অপেক্ষা করুন:
                 </p>
                 <div className="text-center py-2 bg-rose-100/80 rounded-xl">
                   <span className="font-mono text-xl font-black text-rose-700">
                     {formatCountdown(lockout.remainingSeconds)}
                   </span>
-                  <span className="text-[10px] text-rose-600 block mt-0.5">বাকি সময়</span>
                 </div>
               </div>
             )}
 
-            {/* Error Message */}
-            {loginError && !authSuccess && (
-              <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-medium flex items-start gap-2 animate-shake">
+            {loginError && (
+              <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-medium flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                 <span className="leading-snug">{loginError}</span>
               </div>
             )}
 
-            {/* Dedicated Facebook-style Password Login Form */}
-            <form onSubmit={handlePasswordLogin} className="space-y-4 text-xs">
-                
-                {/* Admin Identifier Field */}
-                <div>
-                  <label className="font-bold text-slate-800 block mb-1">
-                    অ্যাডমিন মোবাইল নম্বর বা ইমেইল
+            {/* Primary Google Sign-In for Admin (Works across Mobile, Desktop, Netlify & PWA) */}
+            <div className="space-y-2">
+              <button
+                type="button"
+                disabled={isGoogleLoading || isVerifying}
+                onClick={handleGoogleAdminLogin}
+                className="w-full py-3.5 px-4 bg-white hover:bg-slate-50 border-2 border-blue-900/20 hover:border-blue-900/40 text-blue-950 font-bold text-xs sm:text-sm rounded-xl shadow-xs transition-all flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-50"
+              >
+                <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>
+                  {isGoogleLoading
+                    ? 'Google অ্যাকাউন্ট যাচাই হচ্ছে...'
+                    : `Sign in with Google (${PRIMARY_OWNER_ADMIN_EMAIL})`}
+                </span>
+              </button>
+              <p className="text-[11px] text-slate-500 text-center">
+                পাসওয়ার্ড ভুলে গেলে বা নতুন ডিভাইসে দ্রুত নিরাপদ প্রবেশের জন্য উপরের Google বাটন ব্যবহার করুন।
+              </p>
+            </div>
+
+            {hasBiometric && (
+              <button
+                type="button"
+                disabled={isVerifying || lockout.isLocked}
+                onClick={handleBiometricAuth}
+                className="w-full py-3 px-4 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-900 font-bold text-xs rounded-xl flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <Fingerprint className="w-4 h-4 text-emerald-700" />
+                <span>ফিঙ্গারপ্রিন্ট / বায়োমেট্রিক দিয়ে লগইন করুন</span>
+              </button>
+            )}
+
+            <div className="relative flex items-center py-1">
+              <div className="flex-grow border-t border-slate-200" />
+              <span className="shrink mx-3 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                অথবা পাসওয়ার্ড / PIN দিয়ে লগইন
+              </span>
+              <div className="flex-grow border-t border-slate-200" />
+            </div>
+
+            <form onSubmit={handlePasswordLogin} className="space-y-3.5 text-xs">
+              <div>
+                <label className="font-bold text-slate-800 block mb-1">
+                  অ্যাডমিন Gmail অথবা মোবাইল নম্বর
+                </label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5 pointer-events-none" />
+                  <input
+                    type="text"
+                    required
+                    value={identifier}
+                    onChange={e => setIdentifier(e.target.value)}
+                    placeholder={PRIMARY_OWNER_ADMIN_EMAIL}
+                    className="w-full pl-10 pr-3.5 py-3 bg-slate-50 border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:bg-white focus:border-blue-900 focus:ring-2 focus:ring-blue-900/10 focus:outline-none transition-all"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-bold text-slate-800">
+                    অ্যাডমিন পাসওয়ার্ড বা ৪-ডিজিট PIN
                   </label>
-                  <div className="relative">
-                    <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5 pointer-events-none" />
-                    <input
-                      type="text"
-                      required
-                      value={identifier}
-                      onChange={e => setIdentifier(e.target.value)}
-                      placeholder="01752617360 অথবা admin@tutorhat.com"
-                      className="w-full pl-10 pr-3.5 py-3 bg-slate-50 border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:bg-white focus:border-blue-900 focus:ring-2 focus:ring-blue-900/10 focus:outline-none transition-all"
-                    />
-                  </div>
+                  <span className="text-[10px] text-slate-400">
+                    অবশিষ্ট চেষ্টা: <strong className="text-slate-700">{lockout.attemptsRemaining}</strong>
+                  </span>
                 </div>
 
-                {/* Password Field with Show/Hide Toggle */}
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="font-bold text-slate-800">
-                      অ্যাডমিন পাসওয়ার্ড
-                    </label>
-                    <span className="text-[10px] text-slate-400">
-                      অবশিষ্ট চেষ্টা: <strong className="text-slate-700">{lockout.attemptsRemaining}</strong>
-                    </span>
-                  </div>
-
-                  <div className="relative">
-                    <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5 pointer-events-none" />
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      value={password}
-                      onChange={e => setPassword(e.target.value)}
-                      placeholder="আপনার অ্যাডমিন পাসওয়ার্ড লিখুন"
-                      className="w-full pl-10 pr-10 py-3 bg-slate-50 border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:bg-white focus:border-blue-900 focus:ring-2 focus:ring-blue-900/10 focus:outline-none transition-all"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      className="absolute right-3 top-3 text-slate-400 hover:text-slate-700 cursor-pointer p-0.5"
-                      title={showPassword ? 'পাসওয়ার্ড লুকান' : 'পাসওয়ার্ড দেখুন'}
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Submit Log In Button - Facebook Styled */}
-                <div className="pt-1">
-                  <button
-                    type="submit"
-                    disabled={isVerifying || lockout.isLocked}
-                    className="w-full py-3.5 bg-gradient-to-r from-blue-900 via-blue-950 to-indigo-950 hover:from-blue-950 hover:to-slate-900 text-white font-black text-sm rounded-xl shadow-md hover:shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98 disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    <LogIn className="w-4 h-4 text-amber-400" />
-                    <span>{isVerifying ? 'যাচাই করা হচ্ছে...' : 'লগইন করুন'}</span>
-                  </button>
-                </div>
-
-                {/* Forgot Password Link Button */}
-                <div className="text-center pt-2">
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5 pointer-events-none" />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    value={password}
+                    onChange={e => setPassword(e.target.value)}
+                    placeholder="আপনার অ্যাডমিন পাসওয়ার্ড বা PIN লিখুন"
+                    className="w-full pl-10 pr-10 py-3 bg-slate-50 border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:bg-white focus:border-blue-900 focus:ring-2 focus:ring-blue-900/10 focus:outline-none transition-all"
+                  />
                   <button
                     type="button"
-                    onClick={handleStartForgotPassword}
-                    className="text-xs font-bold text-blue-900 hover:text-blue-700 hover:underline cursor-pointer transition-colors"
+                    onClick={() => setShowPassword(!showPassword)}
+                    className="absolute right-3 top-3 text-slate-400 hover:text-slate-700 cursor-pointer p-0.5"
+                    title={showPassword ? 'পাসওয়ার্ড লুকান' : 'পাসওয়ার্ড দেখুন'}
                   >
-                    পাসওয়ার্ড ভুলে গেছেন? (Forgot Password?)
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
+              </div>
 
-                {!isModal && (
-                  <div className="pt-3 border-t border-slate-100 flex items-center justify-center">
-                    <button
-                      type="button"
-                      onClick={() => navigateTo('home')}
-                      className="text-xs text-slate-500 hover:text-blue-900 font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
-                    >
-                      <ArrowLeft className="w-3.5 h-3.5" />
-                      <span>মূল ওয়েবসাইটে ফিরে যান</span>
-                    </button>
-                  </div>
-                )}
+              <button
+                type="submit"
+                disabled={isVerifying || lockout.isLocked}
+                className="w-full py-3.5 bg-gradient-to-r from-blue-900 via-blue-950 to-indigo-950 hover:from-blue-950 hover:to-slate-900 text-white font-black text-sm rounded-xl shadow-md hover:shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <LogIn className="w-4 h-4 text-amber-400" />
+                <span>{isVerifying ? 'যাচাই করা হচ্ছে...' : 'লগইন করুন'}</span>
+              </button>
 
-              </form>
+              <div className="text-center pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthView('forgot_password');
+                    setResetError('');
+                    setResetSuccessMsg('');
+                    setLoginError('');
+                  }}
+                  className="text-xs font-bold text-blue-900 hover:text-blue-700 hover:underline cursor-pointer transition-colors"
+                >
+                  পাসওয়ার্ড ভুলে গেছেন? (Forgot Password / Reset)
+                </button>
+              </div>
+
+              {!isModal && (
+                <div className="pt-3 border-t border-slate-100 flex items-center justify-center">
+                  <button
+                    type="button"
+                    onClick={() => navigateTo('home')}
+                    className="text-xs text-slate-500 hover:text-blue-900 font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>মূল ওয়েবসাইটে ফিরে যান</span>
+                  </button>
+                </div>
+              )}
+            </form>
           </div>
         )}
 
-        {/* ========================================================================= */}
-        {/* VIEW 2: FORGOT PASSWORD & OTP VERIFICATION TO 01752617360                 */}
-        {/* ========================================================================= */}
+        {/* VIEW 2: REAL FIREBASE FORGOT PASSWORD & GOOGLE RECOVERY */}
         {!authSuccess && authView === 'forgot_password' && (
           <div className="p-6 sm:p-7 space-y-4">
-            
-            {/* Back to Login link */}
             <button
               type="button"
               onClick={() => {
                 setAuthView('login');
-                setOtpError('');
+                setResetError('');
+                setResetSuccessMsg('');
               }}
               className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-600 hover:text-blue-950 cursor-pointer mb-1 transition-colors"
             >
@@ -679,255 +525,70 @@ export const AdminAuthBarrier: React.FC<AdminAuthBarrierProps> = ({
               <span>লগইন পেজে ফিরে যান</span>
             </button>
 
-            {/* Transparent Telecom Carrier Notice - Honest notification */}
-            <div className="bg-amber-50/90 border border-amber-300 rounded-2xl p-4 space-y-2 text-xs text-amber-950">
-              <div className="flex items-center gap-2 font-bold text-amber-900">
-                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                <span>টেলিকম ও এসএমএস গেটওয়ে সংক্রান্ত নোটিশ:</span>
+            <div className="bg-blue-50 border border-blue-200 rounded-2xl p-4 space-y-2 text-xs text-blue-950">
+              <div className="flex items-center gap-2 font-bold text-blue-900">
+                <KeyRound className="w-4 h-4 text-blue-700 shrink-0" />
+                <span>নিরাপদ অ্যাডমিন পাসওয়ার্ড রিকভারি:</span>
               </div>
-              <p className="text-[11px] text-amber-900/90 leading-relaxed">
-                মোবাইল অপারেটরের মাধ্যমে সরাসরি সিম কার্ডে এসএমএস পাঠানোর জন্য একটি সক্রিয় SMS Gateway API (যেমন: Greenweb বা SSL Wireless) প্রয়োজন। ভুয়া এসএমএস মেসেজ না দেখিয়ে নিচে সিস্টেমের জেনারেটকৃত ৬-সংখ্যার ওটিপি কোডটি দেখানো হলো।
+              <p className="text-[11px] text-blue-900/90 leading-relaxed">
+                ১. সরাসরি আপনার অনুমোদিত <strong>{PRIMARY_OWNER_ADMIN_EMAIL}</strong> দিয়ে Google সাইন-ইন করলে পুরোনো পাসওয়ার্ড ছাড়াই অ্যাডমিন প্যানেলে প্রবেশ করতে পারবেন এবং Settings থেকে নতুন PIN/পাসওয়ার্ড সেট করতে পারবেন।
+                <br />
+                ২. অথবা নিচে আপনার অ্যাডমিন ইমেইল দিলে Firebase থেকে নিরাপদ পাসওয়ার্ড রিসেট লিংক পাঠানো হবে।
               </p>
             </div>
 
-            {/* Generated OTP Display Console */}
-            {generatedOtpDisplay && (
-              <div className="bg-gradient-to-br from-blue-950 to-indigo-950 text-white p-4 rounded-2xl shadow-sm space-y-1.5 text-center border border-blue-900">
-                <span className="text-[10px] uppercase font-mono text-blue-200 tracking-wider block">
-                  নিবন্ধিত মোবাইল: {registeredPhone}
-                </span>
-                <div className="flex items-center justify-center gap-2 pt-0.5">
-                  <span className="text-2xl font-black font-mono tracking-widest text-amber-400 bg-white/10 px-4 py-1.5 rounded-xl border border-white/20">
-                    {generatedOtpDisplay}
-                  </span>
-                </div>
-                <span className="text-[10px] text-blue-200/80 block pt-1">
-                  মেয়াদ: <strong className="text-amber-300 font-mono">{formatCountdown(otpCountdown)}</strong> মিনিট
-                </span>
-              </div>
-            )}
+            <button
+              type="button"
+              disabled={isGoogleLoading}
+              onClick={handleGoogleAdminLogin}
+              className="w-full py-3.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              <span>
+                {isGoogleLoading
+                  ? 'Google অ্যাকাউন্ট যাচাই হচ্ছে...'
+                  : `সরাসরি Google দিয়ে অ্যাডমিনে প্রবেশ করুন (${PRIMARY_OWNER_ADMIN_EMAIL})`}
+              </span>
+            </button>
 
-            {/* Error Message */}
-            {otpError && (
-              <div className="p-3 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-medium flex items-start gap-2 animate-shake">
-                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                <span className="leading-snug">{otpError}</span>
-              </div>
-            )}
-
-            {/* OTP Entry Form */}
-            <form onSubmit={handleVerifyOtpSubmit} className="space-y-4 text-xs">
-              <div>
-                <label className="font-bold text-slate-800 block mb-1">
-                  ৬-সংখ্যার ওটিপি কোড দিন:
-                </label>
-                <input
-                  type="text"
-                  maxLength={6}
-                  required
-                  value={otpCode}
-                  onChange={e => setOtpCode(e.target.value.replace(/[^0-9]/g, ''))}
-                  placeholder="৬-সংখ্যার কোড লিখুন"
-                  className="w-full py-3 px-4 bg-slate-50 border border-slate-300 rounded-xl text-center text-lg font-mono font-black tracking-widest text-blue-950 focus:bg-white focus:border-blue-900 focus:outline-none transition-all"
-                />
-              </div>
-
-              <div className="flex items-center justify-between text-xs">
-                <button
-                  type="button"
-                  disabled={otpCountdown > 0 || isSendingOtp}
-                  onClick={handleRequestOtp}
-                  className="text-blue-900 font-bold hover:underline disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center gap-1"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isSendingOtp ? 'animate-spin' : ''}`} />
-                  <span>পুনরায় ওটিপি পাঠান {otpCountdown > 0 ? `(${otpCountdown}s)` : ''}</span>
-                </button>
-              </div>
-
-              <button
-                type="submit"
-                className="w-full py-3.5 bg-blue-900 hover:bg-blue-950 text-white font-bold rounded-xl text-xs shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98"
-              >
-                <ShieldCheck className="w-4 h-4 text-amber-400" />
-                <span>ওটিপি যাচাই করে পাসওয়ার্ড রিসেট করুন</span>
-              </button>
-            </form>
-
-          </div>
-        )}
-
-        {/* ========================================================================= */}
-        {/* VIEW 3: SET NEW ADMIN PASSWORD                                            */}
-        {/* ========================================================================= */}
-        {!authSuccess && authView === 'set_new_password' && (
-          <div className="p-6 sm:p-7 space-y-4">
-            
-            <div className="bg-emerald-50 border border-emerald-300 rounded-2xl p-3.5 flex items-start gap-2.5 text-xs text-emerald-950">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-              <div>
-                <span className="font-bold block text-emerald-900">
-                  পরিচয় যাচাই সম্পন্ন হয়েছে!
-                </span>
-                <span className="text-[11px] text-emerald-800 leading-relaxed block mt-0.5">
-                  মোবাইল নম্বর {registeredPhone}-এর জন্য আপনার নতুন অ্যাডমিন পাসওয়ার্ড নির্ধারণ করুন।
-                </span>
-              </div>
-            </div>
-
-            {/* Error Message */}
             {resetError && (
-              <div className="p-3 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-medium flex items-start gap-2 animate-shake">
+              <div className="p-3 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-medium flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                 <span className="leading-snug">{resetError}</span>
               </div>
             )}
 
-            <form onSubmit={handleSetNewPasswordSubmit} className="space-y-4 text-xs">
-              <div>
-                <label className="font-bold text-slate-800 block mb-1">
-                  নতুন পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর) <span className="text-rose-500">*</span>
-                </label>
-                <div className="relative">
-                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5 pointer-events-none" />
-                  <input
-                    type={showNewPassword ? 'text' : 'password'}
-                    required
-                    value={newPassword}
-                    onChange={e => setNewPassword(e.target.value)}
-                    placeholder="নতুন নিরাপদ পাসওয়ার্ড দিন"
-                    className="w-full pl-10 pr-10 py-3 bg-slate-50 border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:bg-white focus:border-blue-900 focus:outline-none transition-all"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowNewPassword(!showNewPassword)}
-                    className="absolute right-3 top-3 text-slate-400 hover:text-slate-700 cursor-pointer p-0.5"
-                  >
-                    {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              <div>
-                <label className="font-bold text-slate-800 block mb-1">
-                  পাসওয়ার্ড নিশ্চিত করুন <span className="text-rose-500">*</span>
-                </label>
-                <div className="relative">
-                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5 pointer-events-none" />
-                  <input
-                    type={showNewPassword ? 'text' : 'password'}
-                    required
-                    value={confirmPassword}
-                    onChange={e => setConfirmPassword(e.target.value)}
-                    placeholder="পুনরায় নতুন পাসওয়ার্ড দিন"
-                    className="w-full pl-10 pr-3.5 py-3 bg-slate-50 border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:bg-white focus:border-blue-900 focus:outline-none transition-all"
-                  />
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                disabled={isSubmittingReset}
-                className="w-full py-3.5 bg-gradient-to-r from-emerald-600 via-teal-700 to-blue-900 hover:from-emerald-700 hover:to-blue-950 text-white font-bold rounded-xl text-xs shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98 disabled:opacity-50"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                <span>
-                  {isSubmittingReset ? 'সংরক্ষণ করা হচ্ছে...' : 'নতুন পাসওয়ার্ড সংরক্ষণ ও ড্যাশবোর্ডে প্রবেশ'}
-                </span>
-              </button>
-            </form>
-
-          </div>
-        )}
-
-        {/* ========================================================================= */}
-        {/* VIEW 4: MANDATORY FIRST-TIME 4-DIGIT PIN SETUP (Requirement 1)           */}
-        {/* ========================================================================= */}
-        {!authSuccess && authView === 'set_new_pin' && (
-          <div className="p-6 sm:p-7 space-y-4">
-            <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3.5 flex items-start gap-2.5 text-xs text-amber-950">
-              <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-              <div>
-                <span className="font-bold block text-amber-900">
-                  প্রথমবার লগইন সফল — নতুন PIN নির্ধারণ আবশ্যক!
-                </span>
-                <span className="text-[11px] text-amber-800 leading-relaxed block mt-0.5">
-                  নিরাপত্তার স্বার্থে প্রাথমিক PIN (5078) পরিবর্তন করে আপনার নিজস্ব ৪-সংখ্যার একটি গোপন PIN নির্ধারণ করুন।
-                </span>
-              </div>
-            </div>
-
-            {pinSetupError && (
-              <div className="p-3 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-medium flex items-start gap-2 animate-shake">
-                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                <span className="leading-snug">{pinSetupError}</span>
+            {resetSuccessMsg && (
+              <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs font-medium flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                <span className="leading-snug">{resetSuccessMsg}</span>
               </div>
             )}
 
-            <form onSubmit={handleSetNewPinSubmit} className="space-y-4 text-xs">
+            <form onSubmit={handleSendResetEmail} className="space-y-3 text-xs pt-2 border-t border-slate-100">
               <div>
                 <label className="font-bold text-slate-800 block mb-1">
-                  নতুন ৪-সংখ্যার গোপন PIN <span className="text-rose-500">*</span>
+                  অনুমোদিত অ্যাডমিন Gmail ঠিকানা
                 </label>
-                <div className="relative">
-                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5 pointer-events-none" />
-                  <input
-                    type={showNewPin ? 'text' : 'password'}
-                    inputMode="numeric"
-                    pattern="[0-9]*"
-                    maxLength={4}
-                    required
-                    value={newAdminPin}
-                    onChange={e => setNewAdminPin(e.target.value.replace(/[^0-9]/g, ''))}
-                    placeholder="৪-সংখ্যার নতুন PIN লিখুন (যেমন: 8942)"
-                    className="w-full pl-10 pr-10 py-3 bg-slate-50 border border-slate-300 rounded-xl text-center text-lg font-mono font-black tracking-widest text-slate-900 focus:bg-white focus:border-blue-900 focus:outline-none transition-all"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowNewPin(!showNewPin)}
-                    className="absolute right-3 top-3.5 text-slate-400 hover:text-slate-700 cursor-pointer p-0.5"
-                  >
-                    {showNewPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              <div>
-                <label className="font-bold text-slate-800 block mb-1">
-                  নতুন PIN নিশ্চিত করুন <span className="text-rose-500">*</span>
-                </label>
-                <div className="relative">
-                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5 pointer-events-none" />
-                  <input
-                    type={showNewPin ? 'text' : 'password'}
-                    inputMode="numeric"
-                    pattern="[0-9]*"
-                    maxLength={4}
-                    required
-                    value={confirmAdminPin}
-                    onChange={e => setConfirmAdminPin(e.target.value.replace(/[^0-9]/g, ''))}
-                    placeholder="পুনরায় ৪-সংখ্যার নতুন PIN লিখুন"
-                    className="w-full pl-10 pr-3.5 py-3 bg-slate-50 border border-slate-300 rounded-xl text-center text-lg font-mono font-black tracking-widest text-slate-900 focus:bg-white focus:border-blue-900 focus:outline-none transition-all"
-                  />
-                </div>
-              </div>
-
-              <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-[11px] text-slate-600 flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>আপনার PIN কখনো সরাসরি কোড বা ডাটাবেজে সংরক্ষণ করা হয় না (SHA-256 Salted Hash এনক্রিপ্টেড)।</span>
+                <input
+                  type="email"
+                  required
+                  value={resetEmail}
+                  onChange={e => setResetEmail(e.target.value)}
+                  placeholder={PRIMARY_OWNER_ADMIN_EMAIL}
+                  className="w-full py-3 px-4 bg-slate-50 border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:bg-white focus:border-blue-900 focus:outline-none transition-all"
+                />
               </div>
 
               <button
                 type="submit"
-                disabled={isSubmittingPin}
-                className="w-full py-3.5 bg-gradient-to-r from-emerald-600 via-teal-700 to-blue-900 hover:from-emerald-700 hover:to-blue-950 text-white font-bold rounded-xl text-xs shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98 disabled:opacity-50"
+                disabled={isSendingReset}
+                className="w-full py-3 bg-blue-900 hover:bg-blue-950 text-white font-bold rounded-xl text-xs shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
               >
-                <CheckCircle2 className="w-4 h-4" />
-                <span>
-                  {isSubmittingPin ? 'PIN সংরক্ষণ করা হচ্ছে...' : 'নতুন PIN সংরক্ষণ ও ড্যাশবোর্ডে প্রবেশ'}
-                </span>
+                <Mail className="w-4 h-4 text-amber-400" />
+                <span>{isSendingReset ? 'রিসেট ইমেইল পাঠানো হচ্ছে...' : 'ইমেইলে পাসওয়ার্ড রিসেট লিংক পাঠান'}</span>
               </button>
             </form>
-
           </div>
         )}
 
@@ -937,7 +598,6 @@ export const AdminAuthBarrier: React.FC<AdminAuthBarrierProps> = ({
             TutorHat Central Security System · সংরক্ষিত অ্যাডমিন প্যানেল
           </span>
         </div>
-
       </div>
     </div>
   );

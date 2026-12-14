@@ -2,22 +2,42 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Default-deny catch-all
+    // 0. Global Default-Deny Safety Net
     match /{document=**} {
       allow read, write: if false;
     }
 
-    // Global helper functions
+    // 1. Hardened Global Helper Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
     function isValidId(id) {
-      return id is string && id.size() > 0 && id.size() <= 128;
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isShortStr(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isNonEmptyStr(val, maxLen) {
+      return val is string && val.size() > 0 && val.size() <= maxLen;
     }
 
     function isSignedIn() {
-      return request.auth != null;
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
     }
 
     function isBootstrappedAdmin() {
-      return isSignedIn() && (
+      return isVerifiedEmail() && (
         request.auth.token.email == 'mamuntv01980@gmail.com' ||
         request.auth.token.email == 'admin@tutorhat.com'
       );
@@ -25,100 +45,562 @@ service cloud.firestore {
 
     function isAdmin() {
       return isBootstrappedAdmin() || (
-        isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        isVerifiedEmail() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
 
-    // Admins collection: managed by bootstrapped admin
+    function isParticipant(data) {
+      return isSignedIn() &&
+        data.participantUids is list &&
+        data.participantUids.size() <= 5 &&
+        request.auth.uid in data.participantUids;
+    }
+
+    // 2. Standalone Validation Blueprints (anti-update-gap & size bounds)
+    function isValidAdminDoc(data) {
+      return data.keys().hasAll(['email', 'role']) &&
+        data.keys().hasOnly(['email', 'phone', 'role', 'grantedAt']) &&
+        isNonEmptyStr(data.email, 160) &&
+        data.role in ['super_admin', 'admin', 'moderator'] &&
+        (!('phone' in data) || isShortStr(data.phone, 32)) &&
+        (!('grantedAt' in data) || isShortStr(data.grantedAt, 64));
+    }
+
+    function isValidSettings(data, settingId) {
+      return (settingId == 'public' &&
+        data.keys().hasAll(['appName']) &&
+        data.appName is string && data.appName.size() <= 80 &&
+        !data.keys().hasAny(['adminSecurity', 'adminPasswordHash', 'adminPinHash', 'adminPinSalt'])
+      ) || (settingId == 'adminSecurity' &&
+        data.keys().hasOnly([
+          'requireStrongPassword',
+          'adminPasswordHash',
+          'adminPinHash',
+          'adminPinSalt',
+          'biometricPasskeyRegistered',
+          'twoFactorEnabled',
+          'maxFailedAttempts',
+          'lockoutDurationMinutes',
+          'adminAccountConfigured',
+          'primaryAdminName',
+          'primaryAdminEmail',
+          'primaryAdminPhone'
+        ])
+      );
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['id', 'role', 'status', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'email', 'phone', 'role', 'adminRoleLevel', 'gender',
+          'location', 'district', 'avatar', 'status', 'createdAt', 'referralCode',
+          'passwordHash', 'passwordSalt', 'firebaseUid', 'authEmail', 'authProvider',
+          'firebaseAuthSynced', 'lastActiveAt', 'studentInfo', 'preferredMedium', 'bio'
+        ]) &&
+        isValidId(data.id) &&
+        data.role in ['admin', 'tutor', 'guardian'] &&
+        data.status in ['active', 'suspended', 'pending'] &&
+        isNonEmptyStr(data.createdAt, 64) &&
+        (!('name' in data) || isShortStr(data.name, 160)) &&
+        (!('email' in data) || isShortStr(data.email, 160)) &&
+        (!('phone' in data) || isShortStr(data.phone, 32)) &&
+        (!('firebaseUid' in data) || isShortStr(data.firebaseUid, 128)) &&
+        (!('location' in data) || isShortStr(data.location, 300)) &&
+        (!('district' in data) || isShortStr(data.district, 80)) &&
+        (!('avatar' in data) || isShortStr(data.avatar, 1000000)) &&
+        (!('studentInfo' in data) || isShortStr(data.studentInfo, 500)) &&
+        (!('preferredMedium' in data) || isShortStr(data.preferredMedium, 80)) &&
+        (!('bio' in data) || isShortStr(data.bio, 1500));
+    }
+
+    function isValidPublicTutor(data) {
+      return data.keys().hasAll(['id', 'userId', 'fullName', 'verificationStatus']) &&
+        !data.keys().hasAny([
+          'phone', 'email', 'nidNumber', 'nidFrontPhoto', 'nidBackPhoto',
+          'studentIdCardPhoto', 'certificatePhoto', 'passwordHash', 'passwordSalt', 'password'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.userId) &&
+        isShortStr(data.fullName, 160) &&
+        data.verificationStatus == 'verified' &&
+        (!('preferredAreas' in data) || (data.preferredAreas is list && data.preferredAreas.size() <= 40)) &&
+        (!('preferredSubjects' in data) || (data.preferredSubjects is list && data.preferredSubjects.size() <= 40)) &&
+        (!('preferredClasses' in data) || (data.preferredClasses is list && data.preferredClasses.size() <= 30));
+    }
+
+    function isValidTutor(data) {
+      return data.keys().hasAll(['id', 'userId', 'verificationStatus']) &&
+        !data.keys().hasAny(['password', 'passwordHash', 'passwordSalt']) &&
+        isValidId(data.id) &&
+        isValidId(data.userId) &&
+        data.verificationStatus in ['draft', 'pending', 'verified', 'rejected', 'suspended'] &&
+        (!('fullName' in data) || isShortStr(data.fullName, 160)) &&
+        (!('phone' in data) || isShortStr(data.phone, 32)) &&
+        (!('email' in data) || isShortStr(data.email, 160)) &&
+        (!('firebaseUid' in data) || isShortStr(data.firebaseUid, 128)) &&
+        (!('photo' in data) || isShortStr(data.photo, 1000000)) &&
+        (!('selectedCategories' in data) || (data.selectedCategories is list && data.selectedCategories.size() <= 3)) &&
+        (!('preferredAreas' in data) || (data.preferredAreas is list && data.preferredAreas.size() <= 40)) &&
+        (!('preferredSubjects' in data) || (data.preferredSubjects is list && data.preferredSubjects.size() <= 40)) &&
+        (!('preferredClasses' in data) || (data.preferredClasses is list && data.preferredClasses.size() <= 30));
+    }
+
+    function isValidRequest(data) {
+      return data.keys().hasAll(['id', 'guardianName', 'studentClass', 'area', 'status', 'createdAt']) &&
+        isValidId(data.id) &&
+        isNonEmptyStr(data.guardianName, 160) &&
+        isNonEmptyStr(data.studentClass, 120) &&
+        isNonEmptyStr(data.area, 160) &&
+        data.status in ['pending', 'verified', 'converted_to_job', 'cancelled', 'completed', 'rejected'] &&
+        isNonEmptyStr(data.createdAt, 64) &&
+        (!('guardianFirebaseUid' in data) || isShortStr(data.guardianFirebaseUid, 128)) &&
+        (!('subjects' in data) || (data.subjects is list && data.subjects.size() <= 30));
+    }
+
+    function isValidJob(data) {
+      return data.keys().hasAll(['id', 'title', 'classLevel', 'area', 'status', 'postedDate']) &&
+        isValidId(data.id) &&
+        isNonEmptyStr(data.title, 240) &&
+        isNonEmptyStr(data.classLevel, 120) &&
+        isNonEmptyStr(data.area, 160) &&
+        data.status in ['published', 'in_review', 'demo_stage', 'appointed', 'closed'] &&
+        isNonEmptyStr(data.postedDate, 64) &&
+        (!('subjects' in data) || (data.subjects is list && data.subjects.size() <= 30)) &&
+        (!('totalApplications' in data) || (data.totalApplications is number && data.totalApplications >= 0));
+    }
+
+    function isValidApplication(data) {
+      return data.keys().hasAll(['id', 'jobId', 'tutorId', 'status', 'appliedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.jobId) &&
+        isValidId(data.tutorId) &&
+        data.status in ['applied', 'shortlisted', 'demo_scheduled', 'selected', 'rejected'] &&
+        isNonEmptyStr(data.appliedAt, 64) &&
+        (!('participantUids' in data) || (data.participantUids is list && data.participantUids.size() <= 5));
+    }
+
+    function isValidParticipantRecord(data) {
+      return data.keys().hasAll(['id']) &&
+        isValidId(data.id) &&
+        (!('participantUids' in data) || (data.participantUids is list && data.participantUids.size() <= 5));
+    }
+
+    function isValidReview(data) {
+      return data.keys().hasAll(['id', 'tutorId', 'guardianId', 'rating', 'status']) &&
+        isValidId(data.id) &&
+        isValidId(data.tutorId) &&
+        isValidId(data.guardianId) &&
+        data.rating is number && data.rating >= 1 && data.rating <= 5 &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        (!('comment' in data) || isShortStr(data.comment, 2000)) &&
+        (!('participantUids' in data) || (data.participantUids is list && data.participantUids.size() <= 5));
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['id', 'userId', 'title', 'read']) &&
+        isValidId(data.id) &&
+        isValidId(data.userId) &&
+        isNonEmptyStr(data.title, 240) &&
+        data.read is bool &&
+        (!('message' in data) || isShortStr(data.message, 1500)) &&
+        (!('firebaseUid' in data) || isShortStr(data.firebaseUid, 128));
+    }
+
+    function isValidNotice(data) {
+      return data.keys().hasAll(['id', 'title', 'status']) &&
+        isValidId(data.id) &&
+        isNonEmptyStr(data.title, 240) &&
+        data.status in ['published', 'draft', 'archived'] &&
+        (!('description' in data) || isShortStr(data.description, 4000));
+    }
+
+    function isValidMessage(data) {
+      return data.keys().hasAll(['id', 'name', 'mobile', 'message', 'status']) &&
+        isValidId(data.id) &&
+        isNonEmptyStr(data.name, 160) &&
+        isNonEmptyStr(data.mobile, 32) &&
+        isNonEmptyStr(data.message, 4000) &&
+        data.status in ['unread', 'read', 'replied'];
+    }
+
+    function isValidReferral(data) {
+      return data.keys().hasAll(['id', 'referrerId', 'status']) &&
+        isValidId(data.id) &&
+        isValidId(data.referrerId) &&
+        data.status in ['pending', 'completed', 'rewarded'] &&
+        (!('referrerFirebaseUid' in data) || isShortStr(data.referrerFirebaseUid, 128));
+    }
+
+    // 3. Collection Security Rules
+
+    // Admins Registry
     match /admins/{adminId} {
-      allow read: if isSignedIn();
-      allow write: if isBootstrappedAdmin();
+      allow get: if isSignedIn() && isValidId(adminId) && (adminId == request.auth.uid || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isBootstrappedAdmin() && isValidId(adminId) && isValidAdminDoc(incoming());
+      allow delete: if isBootstrappedAdmin() && isValidId(adminId) && adminId != request.auth.uid;
     }
 
-    // 1. Guardian Requests Collection
-    // Guardians can submit request from any phone/device; Admin has full view and deletion management
-    match /requests/{requestId} {
-      allow read, write: if true;
-    }
-
-    // 2. Tutors Collection (Profiles & CVs)
-    // Tutors can register and edit CV; Admin verifies and manages; public can browse
-    match /tutors/{tutorId} {
-      allow read, write: if true;
-    }
-
-    // 3. Tuition Jobs Collection (Job Circulars)
-    // Public can view live tuition jobs; Admin publishes, updates, and deletes
-    match /jobs/{jobId} {
-      allow read, write: if true;
-    }
-
-    // 4. Job Applications Collection
-    // Tutors can apply; Admin & Job Guardians can view, update and delete
-    match /applications/{applicationId} {
-      allow read, write: if true;
-    }
-
-    // 5. Users Collection
-    match /users/{userId} {
-      allow read, write: if true;
-    }
-
-    // 6. Settings & Demo Collections
+    // Platform Settings (Public split from AdminSecurity)
     match /settings/{settingId} {
-      allow read, write: if true;
+      allow get: if isValidId(settingId) && (
+        (settingId == 'public' && resource.data.appName == 'TutorHat') ||
+        isAdmin()
+      );
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(settingId) && isValidSettings(incoming(), settingId);
+      allow delete: if isAdmin() && isValidId(settingId);
     }
 
+    // Users (Private account + role integrity)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (
+        isAdmin() ||
+        (isSignedIn() && existing().firebaseUid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isSignedIn() && resource.data.firebaseUid == request.auth.uid);
+      allow create: if isValidId(userId) && isValidUser(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() &&
+          incoming().firebaseUid == request.auth.uid &&
+          incoming().role in ['guardian', 'tutor'] &&
+          incoming().status == 'active' &&
+          !('adminRoleLevel' in incoming()))
+      );
+      allow update: if isValidId(userId) && isValidUser(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() &&
+          existing().firebaseUid == request.auth.uid &&
+          incoming().firebaseUid == existing().firebaseUid &&
+          incoming().role == existing().role &&
+          incoming().status == existing().status &&
+          !incoming().diff(existing()).affectedKeys().hasAny(['role', 'status', 'adminRoleLevel', 'firebaseUid', 'id']))
+      );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // Public Tutor Directory (Verified, PII-stripped cards only)
+    match /public_tutors/{tutorId} {
+      allow get: if isValidId(tutorId) && (resource.data.verificationStatus == 'verified' || isAdmin());
+      allow list: if resource.data.verificationStatus == 'verified' || isAdmin();
+      allow create, update: if isValidId(tutorId) && isValidPublicTutor(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() &&
+          get(/databases/$(database)/documents/tutors/$(tutorId)).data.firebaseUid == request.auth.uid &&
+          get(/databases/$(database)/documents/tutors/$(tutorId)).data.verificationStatus == 'verified')
+      );
+      allow delete: if isAdmin() && isValidId(tutorId);
+    }
+
+    // Private Tutor Profiles & KYC Documents
+    match /tutors/{tutorId} {
+      allow get: if isValidId(tutorId) && (
+        isAdmin() ||
+        (isSignedIn() && existing().firebaseUid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isSignedIn() && resource.data.firebaseUid == request.auth.uid);
+      allow create: if isValidId(tutorId) && isValidTutor(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() &&
+          incoming().firebaseUid == request.auth.uid &&
+          incoming().verificationStatus in ['draft', 'pending'] &&
+          !incoming().keys().hasAny(['trustScore', 'badgeLevel', 'verifiedDate']) &&
+          (!('totalReviews' in incoming()) || incoming().totalReviews == 0) &&
+          (!('isNidVerified' in incoming()) || incoming().isNidVerified == false) &&
+          (!('isStudentIdVerified' in incoming()) || incoming().isStudentIdVerified == false) &&
+          (!('isAcademicVerified' in incoming()) || incoming().isAcademicVerified == false))
+      );
+      allow update: if isValidId(tutorId) && isValidTutor(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() &&
+          existing().firebaseUid == request.auth.uid &&
+          incoming().firebaseUid == existing().firebaseUid &&
+          incoming().userId == existing().userId &&
+          !incoming().diff(existing()).affectedKeys().hasAny([
+            'verificationStatus', 'trustScore', 'badgeLevel', 'verifiedDate',
+            'isNidVerified', 'isStudentIdVerified', 'isAcademicVerified',
+            'rating', 'totalReviews', 'featured', 'firebaseUid', 'userId', 'id'
+          ]))
+      );
+      allow delete: if isAdmin() && isValidId(tutorId);
+    }
+
+    // Guardian Tuition Requests (Private PII)
+    match /requests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        isAdmin() ||
+        (isSignedIn() && existing().guardianFirebaseUid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isSignedIn() && resource.data.guardianFirebaseUid == request.auth.uid);
+      allow create: if isValidId(requestId) && isValidRequest(incoming()) && (
+        isAdmin() ||
+        (incoming().status == 'pending' &&
+          (!('guardianFirebaseUid' in incoming()) ||
+            (isSignedIn() && incoming().guardianFirebaseUid == request.auth.uid)))
+      );
+      allow update: if isValidId(requestId) && isValidRequest(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() &&
+          existing().guardianFirebaseUid == request.auth.uid &&
+          incoming().guardianFirebaseUid == existing().guardianFirebaseUid &&
+          existing().status == 'pending' &&
+          incoming().status in ['pending', 'cancelled'] &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'studentClass', 'subjects', 'area', 'location', 'monthlyBudget', 'notes'
+          ]))
+      );
+      allow delete: if isAdmin() && isValidId(requestId);
+    }
+
+    // Tuition Jobs (Live Board Circulars)
+    match /jobs/{jobId} {
+      allow get: if isValidId(jobId) && (
+        resource.data.status == 'published' ||
+        isAdmin() ||
+        (isSignedIn() && resource.data.guardianFirebaseUid == request.auth.uid)
+      );
+      allow list: if resource.data.status == 'published' ||
+        isAdmin() ||
+        (isSignedIn() && resource.data.guardianFirebaseUid == request.auth.uid);
+      allow create: if isAdmin() && isValidId(jobId) && isValidJob(incoming());
+      allow update: if isValidId(jobId) && isValidJob(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() &&
+          existing().status == 'published' &&
+          incoming().status == 'published' &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['totalApplications']) &&
+          incoming().totalApplications == existing().totalApplications + 1)
+      );
+      allow delete: if isAdmin() && isValidId(jobId);
+    }
+
+    // Job Applications
+    match /applications/{applicationId} {
+      allow get: if isValidId(applicationId) && (
+        isAdmin() ||
+        (isSignedIn() && (existing().tutorFirebaseUid == request.auth.uid || existing().guardianFirebaseUid == request.auth.uid))
+      );
+      allow list: if isAdmin() || (
+        isSignedIn() && (resource.data.tutorFirebaseUid == request.auth.uid || resource.data.guardianFirebaseUid == request.auth.uid)
+      );
+      allow create: if isValidId(applicationId) && isValidApplication(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() &&
+          incoming().tutorFirebaseUid == request.auth.uid &&
+          incoming().status == 'applied' &&
+          exists(/databases/$(database)/documents/jobs/$(incoming().jobId)))
+      );
+      allow update: if isValidId(applicationId) && isValidApplication(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() &&
+          existing().guardianFirebaseUid == request.auth.uid &&
+          existing().status in ['applied', 'shortlisted', 'demo_scheduled'] &&
+          incoming().tutorFirebaseUid == existing().tutorFirebaseUid &&
+          incoming().jobId == existing().jobId &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status']))
+      );
+      allow delete: if isAdmin() && isValidId(applicationId);
+    }
+
+    // Demo Classes
     match /demos/{demoId} {
-      allow read, write: if true;
+      allow get: if isValidId(demoId) && (isAdmin() || isParticipant(existing()));
+      allow list: if isAdmin() || isParticipant(resource.data);
+      allow create: if isValidId(demoId) && isValidParticipantRecord(incoming()) && (
+        isAdmin() || isParticipant(incoming())
+      );
+      allow update: if isValidId(demoId) && isValidParticipantRecord(incoming()) && (
+        isAdmin() ||
+        (isParticipant(existing()) &&
+          existing().status != 'cancelled' &&
+          incoming().participantUids == existing().participantUids &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'date', 'time', 'notes', 'result', 'guardianFeedback', 'tutorFeedback'
+          ]))
+      );
+      allow delete: if isAdmin() && isValidId(demoId);
     }
 
+    // Confirmed Tuitions (Terminal State Locked once completed/cancelled)
     match /confirmations/{confId} {
-      allow read, write: if true;
+      allow get: if isValidId(confId) && (isAdmin() || isParticipant(existing()));
+      allow list: if isAdmin() || isParticipant(resource.data);
+      allow create: if isValidId(confId) && isValidParticipantRecord(incoming()) && (
+        isAdmin() || (isParticipant(incoming()) && incoming().status == 'confirmed')
+      );
+      allow update: if isValidId(confId) && isValidParticipantRecord(incoming()) && (
+        isAdmin() ||
+        (isParticipant(existing()) &&
+          existing().status == 'confirmed' &&
+          incoming().participantUids == existing().participantUids &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedClassesCount']))
+      );
+      allow delete: if isAdmin() && isValidId(confId);
     }
 
+    // Attendance Logs
     match /attendance/{attId} {
-      allow read, write: if true;
+      allow get: if isValidId(attId) && (isAdmin() || isParticipant(existing()));
+      allow list: if isAdmin() || isParticipant(resource.data);
+      allow create: if isValidId(attId) && isValidParticipantRecord(incoming()) && (
+        isAdmin() || isParticipant(incoming())
+      );
+      allow update: if isValidId(attId) && isValidParticipantRecord(incoming()) && (
+        isAdmin() ||
+        (isParticipant(existing()) &&
+          incoming().participantUids == existing().participantUids &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['verifiedByGuardian', 'verifiedDate']))
+      );
+      allow delete: if isAdmin() && isValidId(attId);
     }
 
+    // Payments & Salary Invoices
     match /payments/{paymentId} {
-      allow read, write: if true;
+      allow get: if isValidId(paymentId) && (isAdmin() || isParticipant(existing()));
+      allow list: if isAdmin() || isParticipant(resource.data);
+      allow create: if isValidId(paymentId) && isValidParticipantRecord(incoming()) && (
+        isAdmin() || isParticipant(incoming())
+      );
+      allow update: if isValidId(paymentId) && isValidParticipantRecord(incoming()) && (
+        isAdmin() ||
+        (isParticipant(existing()) &&
+          incoming().participantUids == existing().participantUids &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['acknowledgedByTutor']))
+      );
+      allow delete: if isAdmin() && isValidId(paymentId);
     }
 
+    // Experience Certificates (Admin issued)
     match /certificates/{certId} {
-      allow read, write: if true;
+      allow get: if isValidId(certId) && (
+        isAdmin() ||
+        (isSignedIn() && existing().tutorFirebaseUid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isSignedIn() && resource.data.tutorFirebaseUid == request.auth.uid);
+      allow create, update, delete: if isAdmin() && isValidId(certId);
     }
 
+    // Reviews & Ratings
     match /reviews/{reviewId} {
-      allow read, write: if true;
+      allow get: if isValidId(reviewId) && (
+        resource.data.status == 'approved' ||
+        isAdmin() ||
+        isParticipant(existing())
+      );
+      allow list: if resource.data.status == 'approved' || isAdmin() || isParticipant(resource.data);
+      allow create: if isValidId(reviewId) && isValidReview(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() &&
+          incoming().guardianFirebaseUid == request.auth.uid &&
+          incoming().status == 'pending')
+      );
+      allow update: if isValidId(reviewId) && isValidReview(incoming()) && (
+        isAdmin() ||
+        (isParticipant(existing()) &&
+          incoming().status == existing().status &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['tutorReply', 'helpfulCount']))
+      );
+      allow delete: if isAdmin() && isValidId(reviewId);
     }
 
+    // User Notifications
     match /notifications/{notifId} {
-      allow read, write: if true;
+      allow get: if isValidId(notifId) && (
+        isAdmin() ||
+        (isSignedIn() && existing().firebaseUid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isSignedIn() && resource.data.firebaseUid == request.auth.uid);
+      allow create: if isValidId(notifId) && isValidNotification(incoming()) && isSignedIn();
+      allow update: if isValidId(notifId) && isValidNotification(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() &&
+          existing().firebaseUid == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['read']) &&
+          incoming().read == true)
+      );
+      allow delete: if isAdmin() && isValidId(notifId);
     }
 
+    // Notice Board
     match /notices/{noticeId} {
-      allow read, write: if true;
+      allow get: if isValidId(noticeId) && (resource.data.status == 'published' || isAdmin());
+      allow list: if resource.data.status == 'published' || isAdmin();
+      allow create, update: if isAdmin() && isValidId(noticeId) && isValidNotice(incoming());
+      allow delete: if isAdmin() && isValidId(noticeId);
     }
 
+    // Contact Messages (Admin reads/updates/deletes; intake form writes unread only)
     match /messages/{messageId} {
-      allow read, write: if true;
+      allow get, list: if isAdmin();
+      allow create: if isValidId(messageId) && isValidMessage(incoming()) && (
+        isAdmin() || incoming().status == 'unread'
+      );
+      allow update: if isAdmin() && isValidId(messageId) && isValidMessage(incoming());
+      allow delete: if isAdmin() && isValidId(messageId);
     }
 
+    // Referrals
     match /referrals/{referralId} {
-      allow read, write: if true;
+      allow get: if isValidId(referralId) && (
+        isAdmin() ||
+        (isSignedIn() && existing().referrerFirebaseUid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isSignedIn() && resource.data.referrerFirebaseUid == request.auth.uid);
+      allow create: if isValidId(referralId) && isValidReferral(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() &&
+          incoming().referrerFirebaseUid == request.auth.uid &&
+          incoming().status == 'pending')
+      );
+      allow update: if isAdmin() && isValidId(referralId) && isValidReferral(incoming());
+      allow delete: if isAdmin() && isValidId(referralId);
     }
 
+    // Student Progress Reports
     match /progress_reports/{reportId} {
-      allow read, write: if true;
+      allow get: if isValidId(reportId) && (isAdmin() || isParticipant(existing()));
+      allow list: if isAdmin() || isParticipant(resource.data);
+      allow create: if isValidId(reportId) && isValidParticipantRecord(incoming()) && (
+        isAdmin() || isParticipant(incoming())
+      );
+      allow update: if isAdmin() && isValidId(reportId) && isValidParticipantRecord(incoming());
+      allow delete: if isAdmin() && isValidId(reportId);
     }
 
-    match /chat_messages/{msgId} {
-      allow read, write: if true;
-    }
-
+    // Chat Conversations
     match /chat_conversations/{convId} {
-      allow read, write: if true;
+      allow get: if isValidId(convId) && (isAdmin() || isParticipant(existing()));
+      allow list: if isAdmin() || isParticipant(resource.data);
+      allow create: if isValidId(convId) && isValidParticipantRecord(incoming()) && (
+        isAdmin() || isParticipant(incoming())
+      );
+      allow update: if isValidId(convId) && isValidParticipantRecord(incoming()) && (
+        isAdmin() ||
+        (isParticipant(existing()) &&
+          incoming().participantUids == existing().participantUids &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'lastMessageText', 'lastMessageTime', 'unreadCountGuardian', 'unreadCountTutor'
+          ]))
+      );
+      allow delete: if isAdmin() && isValidId(convId);
+    }
+
+    // Chat Messages
+    match /chat_messages/{msgId} {
+      allow get: if isValidId(msgId) && (isAdmin() || isParticipant(existing()));
+      allow list: if isAdmin() || isParticipant(resource.data);
+      allow create: if isValidId(msgId) && isValidParticipantRecord(incoming()) && (
+        isAdmin() || isParticipant(incoming())
+      );
+      allow update: if isValidId(msgId) && isValidParticipantRecord(incoming()) && (
+        isAdmin() ||
+        (isParticipant(existing()) &&
+          incoming().participantUids == existing().participantUids &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['read']) &&
+          incoming().read == true)
+      );
+      allow delete: if isAdmin() && isValidId(msgId);
     }
   }
 }

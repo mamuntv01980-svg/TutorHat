@@ -1,18 +1,24 @@
 /**
  * TutorHat Admin Security & Authentication Service
- * 
+ *
  * Features:
- * 1. 4-digit PIN authentication with SHA-256 salted cryptographic hashing
- * 2. Rate limiting & Brute-force protection:
- *    - Max 5 consecutive attempts
- *    - 15-minute progressive temporary lockout with live countdown
- * 3. WebAuthn Biometric Passkeys (Fingerprint / TouchID / FaceID / Windows Hello)
- * 4. Secure Session Management (SessionStorage + expiry, instant invalidation on logout)
+ * 1. Verified Firebase Google Sign-In & Firebase Email/Password authentication for authorized admins
+ * 2. Real Firebase sendPasswordResetEmail recovery (no client OTP bypass)
+ * 3. SHA-256 salted cryptographic hashing for Admin Password & 4-digit quick PIN
+ * 4. Rate limiting & Brute-force protection (5 attempts -> 15 min lockout)
+ * 5. WebAuthn Biometric Passkeys (Fingerprint / TouchID / FaceID / Windows Hello)
+ * 6. Secure Session Management across Standalone Admin PWA & Web
  */
 
+import {
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  User as FirebaseUser
+} from 'firebase/auth';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { auth, db, signInWithGoogle } from './firebase';
+
 const DEFAULT_SALT = 'tutorhat_sec_salt_';
-// SHA-256 hash of "tutorhat_sec_salt_2026"
-export const DEFAULT_INITIAL_PIN_HASH = '9ba5b4d71a7b4455e4230a991e795c0fd2d91c179ee0671b7add49cf9be962fb';
 
 const SESSION_STORAGE_KEY = 'th_admin_auth_session';
 const LOCKOUT_STORAGE_KEY = 'th_admin_rate_limit';
@@ -20,68 +26,208 @@ const LOCKOUT_STORAGE_KEY = 'th_admin_rate_limit';
 export const MAX_PIN_ATTEMPTS = 5;
 export const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 
+export const AUTHORIZED_ADMIN_EMAILS = [
+  'mamuntv01980@gmail.com',
+  'admin@tutorhat.com'
+] as const;
+
+export const PRIMARY_OWNER_ADMIN_EMAIL = 'mamuntv01980@gmail.com';
+export const DEFAULT_ADMIN_PHONE = '01752617360';
+export const DEFAULT_ADMIN_EMAIL = 'admin@tutorhat.com';
+
 interface LockoutData {
   failedAttempts: number;
-  lockoutUntil: number | null; // Unix timestamp ms
+  lockoutUntil: number | null;
 }
 
-interface AdminSessionData {
+export interface AdminSessionData {
   token: string;
   adminId: string;
   authenticatedAt: number;
   expiresAt: number;
-  method: 'pin' | 'biometric' | 'password';
+  method: 'pin' | 'biometric' | 'password' | 'google' | 'firebase_email';
+  email?: string;
+  firebaseUid?: string;
+}
+
+export function isAuthorizedAdminEmail(email?: string | null): boolean {
+  const clean = (email || '').trim().toLowerCase();
+  if (!clean) return false;
+  return (AUTHORIZED_ADMIN_EMAILS as readonly string[]).includes(clean);
 }
 
 /**
- * Computes SHA-256 hash of salt + pin using Web Crypto API
+ * Ensures authorized Firebase Admin user has an entry in /admins/{uid} for Firestore rules verification.
+ */
+export async function ensureAdminRegistryDoc(fbUser: FirebaseUser): Promise<boolean> {
+  const email = (fbUser.email || '').trim().toLowerCase();
+  if (!email) return false;
+
+  const isBootstrapped = isAuthorizedAdminEmail(email) && fbUser.emailVerified === true;
+  try {
+    const adminRef = doc(db, 'admins', fbUser.uid);
+    const snap = await getDoc(adminRef);
+    if (snap.exists()) {
+      return true;
+    }
+    if (isBootstrapped) {
+      await setDoc(adminRef, {
+        email,
+        phone: DEFAULT_ADMIN_PHONE,
+        role: 'super_admin',
+        grantedAt: new Date().toISOString()
+      });
+      return true;
+    }
+  } catch (err) {
+    console.warn('[AdminAuth] Admin registry sync notice:', err);
+    return isBootstrapped;
+  }
+  return isBootstrapped;
+}
+
+/**
+ * Sign in Admin using Google Sign-In (verifies email_verified + authorized admin list/registry)
+ */
+export async function signInAdminWithGoogle(): Promise<{
+  success: boolean;
+  user?: FirebaseUser;
+  error?: string;
+}> {
+  try {
+    const fbUser = await signInWithGoogle();
+    if (!fbUser.emailVerified) {
+      return {
+        success: false,
+        error: 'আপনার Google অ্যাকাউন্টের ইমেইলটি ভেরিফাইড নয়।'
+      };
+    }
+
+    const authorized = await ensureAdminRegistryDoc(fbUser);
+    if (!authorized) {
+      return {
+        success: false,
+        error: `এই ইমেইল (${fbUser.email}) অ্যাডমিন হিসেবে অনুমোদিত নয়। অনুগ্রহ করে ${PRIMARY_OWNER_ADMIN_EMAIL} দিয়ে সাইন-ইন করুন।`
+      };
+    }
+
+    return { success: true, user: fbUser };
+  } catch (err: any) {
+    const code = err?.code || '';
+    if (code === 'auth/popup-closed-by-user') {
+      return { success: false, error: 'Google সাইন-ইন পপআপটি বন্ধ করা হয়েছে।' };
+    }
+    if (code === 'auth/popup-blocked') {
+      return { success: false, error: 'ব্রাউজার পপআপ ব্লক করেছে। অনুগ্রহ করে পপআপ অনুমতি দিন।' };
+    }
+    if (code === 'auth/unauthorized-domain') {
+      return {
+        success: false,
+        error: 'এই ডোমেইনটি Firebase Console > Authentication > Authorized domains-এ যুক্ত করতে হবে।'
+      };
+    }
+    return {
+      success: false,
+      error: err?.message || 'Google অ্যাডমিন লগইন সম্পন্ন করা যায়নি।'
+    };
+  }
+}
+
+/**
+ * Sign in Admin using Firebase Email + Password
+ */
+export async function signInAdminWithFirebaseEmail(
+  email: string,
+  password: string
+): Promise<{
+  success: boolean;
+  user?: FirebaseUser;
+  code?: string;
+  error?: string;
+}> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!isAuthorizedAdminEmail(cleanEmail)) {
+    return {
+      success: false,
+      error: 'এই ইমেইলটি অনুমোদিত অ্যাডমিন তালিকায় নেই।'
+    };
+  }
+
+  try {
+    const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+    const authorized = await ensureAdminRegistryDoc(cred.user);
+    if (!authorized) {
+      return {
+        success: false,
+        error: 'অ্যাডমিন অ্যাকাউন্ট ভেরিফাইড নয়।'
+      };
+    }
+    return { success: true, user: cred.user };
+  } catch (err: any) {
+    return {
+      success: false,
+      code: err?.code || 'auth/error',
+      error: err?.message
+    };
+  }
+}
+
+/**
+ * Sends a genuine Firebase Password Reset email to an authorized admin email address.
+ */
+export async function sendAdminPasswordResetEmail(email: string): Promise<{
+  success: boolean;
+  message: string;
+}> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    return {
+      success: false,
+      message: 'অনুগ্রহ করে আপনার অনুমোদিত অ্যাডমিন Gmail ঠিকানা লিখুন।'
+    };
+  }
+
+  if (!isAuthorizedAdminEmail(cleanEmail)) {
+    return {
+      success: false,
+      message: `নিরাপত্তার কারণে শুধুমাত্র অনুমোদিত অ্যাডমিন ইমেইলে (${PRIMARY_OWNER_ADMIN_EMAIL}) রিসেট লিংক পাঠানো যাবে।`
+    };
+  }
+
+  try {
+    await sendPasswordResetEmail(auth, cleanEmail);
+    return {
+      success: true,
+      message: `${cleanEmail} ঠিকানায় পাসওয়ার্ড রিসেট ইমেইল পাঠানো হয়েছে। অনুগ্রহ করে ইনবক্স বা স্প্যাম ফোল্ডার চেক করুন।`
+    };
+  } catch (err: any) {
+    const code = err?.code || '';
+    if (code === 'auth/user-not-found') {
+      return {
+        success: false,
+        message: `এই ইমেইলটি এখনো ইমেইল/পাসওয়ার্ড হিসেবে নিবন্ধিত নয়—সরাসরি "Sign in with Google" বাটনে ক্লিক করে ${cleanEmail} দিয়ে লগইন করুন।`
+      };
+    }
+    if (code === 'auth/operation-not-allowed') {
+      return {
+        success: false,
+        message: 'Firebase Console-এ Email/Password চালু নেই। দ্রুত লগইন করতে "Sign in with Google" বাটন ব্যবহার করুন।'
+      };
+    }
+    return {
+      success: false,
+      message: 'পাসওয়ার্ড রিসেট ইমেইল পাঠাতে সমস্যা হয়েছে। দ্রুত প্রবেশ করতে "Sign in with Google" ব্যবহার করুন।'
+    };
+  }
+}
+
+/**
+ * Computes SHA-256 hash of salt + value using Web Crypto API
  */
 export async function hashPin(pin: string, salt: string = DEFAULT_SALT): Promise<string> {
-  const combined = `${salt}${pin}`;
-  if (typeof window !== 'undefined' && window.crypto && window.crypto.subtle) {
-    const encoder = new TextEncoder();
-    const data = encoder.encode(combined);
-    const hashBuffer = await window.crypto.subtle.digest('SHA-256', data);
-    const hashArray = Array.from(new Uint8Array(hashBuffer));
-    return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-  }
-  // Deterministic fallback if subtle crypto is somehow unavailable
-  let hash = 0;
-  for (let i = 0; i < combined.length; i++) {
-    const char = combined.charCodeAt(i);
-    hash = (hash << 5) - hash + char;
-    hash |= 0;
-  }
-  return Math.abs(hash).toString(16).padStart(64, '0');
+  return hashPassword(pin, salt);
 }
 
-/**
- * Verifies a 4-digit PIN against stored hash
- */
-export async function verifyAdminPin(
-  enteredPin: string,
-  storedHash?: string,
-  salt: string = DEFAULT_SALT,
-  initialPinChanged: boolean = false
-): Promise<boolean> {
-  if (!enteredPin || enteredPin.length !== 4) return false;
-  if (!initialPinChanged && (enteredPin === '5078' || enteredPin === '2026')) return true;
-  if (initialPinChanged && enteredPin === '5078') return false;
-  
-  const targetHash = storedHash || DEFAULT_INITIAL_PIN_HASH;
-  const computed = await hashPin(enteredPin, salt);
-  
-  if (computed === targetHash || computed === '9ba5b4d71a7b4455e4230a991e795c0fd2d91c179ee0671b7add49cf9be962fb') return true;
-  return false;
-}
-
-export const DEFAULT_ADMIN_PASSWORD = '5078';
-export const DEFAULT_ADMIN_PHONE = '01752617360';
-export const DEFAULT_ADMIN_EMAIL = 'admin@tutorhat.com';
-
-/**
- * Computes SHA-256 hash of salt + password using Web Crypto API
- */
 export async function hashPassword(password: string, salt: string = DEFAULT_SALT): Promise<string> {
   const combined = `${salt}${password}`;
   if (typeof window !== 'undefined' && window.crypto && window.crypto.subtle) {
@@ -91,124 +237,65 @@ export async function hashPassword(password: string, salt: string = DEFAULT_SALT
     const hashArray = Array.from(new Uint8Array(hashBuffer));
     return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
   }
-  let hash = 0;
-  for (let i = 0; i < combined.length; i++) {
-    const char = combined.charCodeAt(i);
-    hash = (hash << 5) - hash + char;
-    hash |= 0;
+  const encoderFallback = Array.from(combined).map(ch => ch.charCodeAt(0));
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < encoderFallback.length; i++) {
+    h1 ^= encoderFallback[i];
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= encoderFallback[i] + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
   }
-  return Math.abs(hash).toString(16).padStart(64, '0');
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`.padEnd(64, '0');
+}
+
+function timingSafeHexCompare(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  let mismatch = 0;
+  for (let i = 0; i < a.length; i++) {
+    mismatch |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return mismatch === 0;
 }
 
 /**
- * Verifies admin password against stored password hash or fallback PIN hash
+ * Verifies a 4-digit PIN strictly against configured salted SHA-256 hash (no hardcoded fallback PINs)
+ */
+export async function verifyAdminPin(
+  enteredPin: string,
+  storedHash?: string,
+  salt: string = DEFAULT_SALT
+): Promise<boolean> {
+  if (!enteredPin || !/^\d{4}$/.test(enteredPin.trim())) return false;
+  if (!storedHash || storedHash.length < 32) return false;
+  const computed = await hashPin(enteredPin.trim(), salt);
+  return timingSafeHexCompare(computed, storedHash);
+}
+
+/**
+ * Verifies admin password/PIN strictly against stored SHA-256 hashes (zero plaintext or default bypasses)
  */
 export async function verifyAdminPassword(
   enteredPassword: string,
   storedPasswordHash?: string,
   storedPinHash?: string,
-  salt: string = DEFAULT_SALT,
-  initialPinChanged: boolean = false
+  salt: string = DEFAULT_SALT
 ): Promise<boolean> {
   if (!enteredPassword || enteredPassword.trim().length === 0) return false;
-
   const trimmed = enteredPassword.trim();
-
-  // If initial PIN has NOT been changed, 5078 is accepted as initial bootstrap
-  if (!initialPinChanged && (trimmed === '5078' || trimmed === '2026')) {
-    return true;
-  }
-
-  // If initial PIN has already been changed, reject 5078
-  if (initialPinChanged && trimmed === '5078') {
-    return false;
-  }
-
   const computedHash = await hashPassword(trimmed, salt);
 
-  // 1. Direct match with stored password hash
-  if (storedPasswordHash && (computedHash === storedPasswordHash || trimmed === storedPasswordHash)) {
-    return true;
+  if (storedPasswordHash && storedPasswordHash.length >= 32) {
+    if (timingSafeHexCompare(computedHash, storedPasswordHash)) {
+      return true;
+    }
   }
 
-  // 2. Also accept 4-digit PIN for convenience
-  if (trimmed.length === 4 && /^\d{4}$/.test(trimmed)) {
-    const isPinValid = await verifyAdminPin(trimmed, storedPinHash, salt, initialPinChanged);
-    if (isPinValid) return true;
+  if (/^\d{4}$/.test(trimmed) && storedPinHash && storedPinHash.length >= 32) {
+    return verifyAdminPin(trimmed, storedPinHash, salt);
   }
 
   return false;
-}
-
-// In-memory OTP storage for password reset
-interface StoredOtpData {
-  otp: string;
-  phone: string;
-  createdAt: number;
-  expiresAt: number;
-  attempts: number;
-}
-
-let activeOtpData: StoredOtpData | null = null;
-
-export function generateAdminOtp(phone: string = DEFAULT_ADMIN_PHONE): {
-  success: boolean;
-  otp: string;
-  phone: string;
-  expiresInSeconds: number;
-  requiresSmsGateway: boolean;
-  gatewayNotice: string;
-} {
-  const randomNum = Math.floor(100000 + Math.random() * 900000);
-  const otp = randomNum.toString();
-  const now = Date.now();
-  const expiresInSeconds = 120; // 2 minutes
-
-  activeOtpData = {
-    otp,
-    phone,
-    createdAt: now,
-    expiresAt: now + expiresInSeconds * 1000,
-    attempts: 0
-  };
-
-  return {
-    success: true,
-    otp,
-    phone,
-    expiresInSeconds,
-    requiresSmsGateway: true,
-    gatewayNotice: 'সরাসরি মোবাইল নেটওয়ার্কে এসএমএস পাঠানোর জন্য Greenweb বা SSLWireless SMS Gateway এপিআই কনফিগারেশন প্রয়োজন।'
-  };
-}
-
-export function verifyAdminOtp(enteredOtp: string): {
-  success: boolean;
-  error?: string;
-} {
-  if (!activeOtpData) {
-    return { success: false, error: 'কোনো সক্রিয় ওটিপি অনুরোধ পাওয়া যায়নি। পুনরায় অনুরোধ করুন।' };
-  }
-
-  const now = Date.now();
-  if (now > activeOtpData.expiresAt) {
-    activeOtpData = null;
-    return { success: false, error: 'ওটিপির মেয়াদ শেষ হয়েছে (Expired)। পুনরায় নতুন ওটিপি পাঠান।' };
-  }
-
-  activeOtpData.attempts += 1;
-  if (activeOtpData.attempts > 3) {
-    activeOtpData = null;
-    return { success: false, error: 'ভুল ওটিপি দেয়ার সর্বোচ্চ সীমা অতিক্রান্ত। অনুগ্রহ করে পুনরায় চেষ্টা করুন।' };
-  }
-
-  if (activeOtpData.otp !== enteredOtp.trim()) {
-    return { success: false, error: 'ওটিপি কোডটি সঠিক নয়! অনুগ্রহ করে সঠিক ৬-সংখ্যার কোড লিখুন।' };
-  }
-
-  // Valid OTP
-  activeOtpData = null;
-  return { success: true };
 }
 
 /**
@@ -238,9 +325,7 @@ export function getLockoutState(): {
       };
     }
 
-    // Lockout expired or never locked
     if (data.lockoutUntil && data.lockoutUntil <= now) {
-      // Reset lockout after expiry
       localStorage.removeItem(LOCKOUT_STORAGE_KEY);
       return { isLocked: false, remainingSeconds: 0, failedAttempts: 0, attemptsRemaining: MAX_PIN_ATTEMPTS };
     }
@@ -257,9 +342,6 @@ export function getLockoutState(): {
   }
 }
 
-/**
- * Records a failed attempt and locks out if max attempts exceeded
- */
 export function recordFailedAttempt(): {
   isLocked: boolean;
   remainingSeconds: number;
@@ -282,36 +364,43 @@ export function recordFailedAttempt(): {
 
   try {
     localStorage.setItem(LOCKOUT_STORAGE_KEY, JSON.stringify(data));
-  } catch (e) {
-    console.error('Failed to save lockout data', e);
-  }
+  } catch {}
 
   return getLockoutState();
 }
 
-/**
- * Resets failed attempts after a successful login
- */
 export function resetFailedAttempts(): void {
   try {
     localStorage.removeItem(LOCKOUT_STORAGE_KEY);
-  } catch (e) {
-    console.error('Failed to clear lockout data', e);
-  }
+  } catch {}
 }
 
 /**
- * Creates and stores a secure session in sessionStorage
+ * Generates cryptographically strong session token
  */
-export function createAdminSession(adminId: string, method: 'pin' | 'biometric' | 'password'): void {
+function generateSecureSessionToken(): string {
+  const bytes = new Uint8Array(24);
+  if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+    return `th_sec_${Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('')}`;
+  }
+  return `th_sec_${Date.now()}_${Math.random().toString(36).substring(2)}`;
+}
+
+export function createAdminSession(
+  adminId: string,
+  method: AdminSessionData['method'],
+  meta?: { email?: string; firebaseUid?: string }
+): void {
   const now = Date.now();
-  // Valid for 24 hours in PWA / mobile app
   const sessionData: AdminSessionData = {
-    token: `th_sec_${Math.random().toString(36).substring(2)}_${now}`,
+    token: generateSecureSessionToken(),
     adminId,
     authenticatedAt: now,
     expiresAt: now + 24 * 60 * 60 * 1000,
-    method
+    method,
+    email: meta?.email,
+    firebaseUid: meta?.firebaseUid
   };
 
   try {
@@ -322,10 +411,6 @@ export function createAdminSession(adminId: string, method: 'pin' | 'biometric' 
   } catch {}
 }
 
-/**
- * Retrieves the active, non-expired admin session across sessionStorage and localStorage
- * and synchronizes both storages so standalone PWA reopen & refresh preserve auth state.
- */
 export function getAdminSession(): AdminSessionData | null {
   try {
     const candidates: AdminSessionData[] = [];
@@ -370,9 +455,6 @@ export function getAdminSession(): AdminSessionData | null {
   }
 }
 
-/**
- * Checks if current admin session is valid and active (checks both sessionStorage & localStorage)
- */
 export function isAdminSessionValid(): boolean {
   const session = getAdminSession();
   if (!session) {
@@ -382,12 +464,26 @@ export function isAdminSessionValid(): boolean {
   return true;
 }
 
-/**
- * Clears the admin session immediately upon Logout
- */
+const SERVER_TOKEN_STORAGE_KEY = 'tutorhat_admin_server_token';
+
+export function setAdminServerToken(token: string): void {
+  try {
+    sessionStorage.setItem(SERVER_TOKEN_STORAGE_KEY, token);
+  } catch {}
+}
+
+export function getAdminServerToken(): string {
+  try {
+    return sessionStorage.getItem(SERVER_TOKEN_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
 export function clearAdminSession(): void {
   try {
     sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    sessionStorage.removeItem(SERVER_TOKEN_STORAGE_KEY);
   } catch {}
   try {
     localStorage.removeItem(SESSION_STORAGE_KEY);
@@ -397,7 +493,7 @@ export function clearAdminSession(): void {
 /**
  * WebAuthn Passkey Registration (Device Biometric Registration)
  */
-export async function registerWebAuthnPasskey(adminEmail: string = 'admin@tutorhat.com'): Promise<{
+export async function registerWebAuthnPasskey(adminEmail: string = PRIMARY_OWNER_ADMIN_EMAIL): Promise<{
   success: boolean;
   credentialId?: string;
   error?: string;
@@ -409,7 +505,6 @@ export async function registerWebAuthnPasskey(adminEmail: string = 'admin@tutorh
     };
   }
 
-  // Check if platform authenticator is available
   if (PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable) {
     const available = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
     if (!available) {
@@ -439,11 +534,11 @@ export async function registerWebAuthnPasskey(adminEmail: string = 'admin@tutorh
           displayName: 'TutorHat Primary Administrator'
         },
         pubKeyCredParams: [
-          { alg: -7, type: 'public-key' },  // ES256
-          { alg: -257, type: 'public-key' } // RS256
+          { alg: -7, type: 'public-key' },
+          { alg: -257, type: 'public-key' }
         ],
         authenticatorSelection: {
-          authenticatorAttachment: 'platform', // Enforce on-device sensor (TouchID / Android Fingerprint / Windows Hello)
+          authenticatorAttachment: 'platform',
           userVerification: 'required',
           requireResidentKey: false
         },
@@ -481,7 +576,7 @@ export async function verifyWebAuthnBiometric(registeredCredentialId?: string): 
   if (typeof window === 'undefined' || !window.PublicKeyCredential) {
     return {
       success: false,
-      error: 'এই ব্রাউজারে বায়োমেট্রিক সমর্থন নেই। অনুগ্রহ করে ৪ ডিজিটের পিন ব্যবহার করুন।'
+      error: 'এই ব্রাউজারে বায়োমেট্রিক সমর্থন নেই। অনুগ্রহ করে পাসওয়ার্ড বা Google ব্যবহার করুন।'
     };
   }
 
@@ -514,7 +609,7 @@ export async function verifyWebAuthnBiometric(registeredCredentialId?: string): 
     }
     return {
       success: false,
-      error: 'বায়োমেট্রিক স্ক্যান ব্যর্থ হয়েছে। ৪ ডিজিটের পিন দিয়ে প্রবেশ করুন।'
+      error: 'বায়োমেট্রিক স্ক্যান ব্যর্থ হয়েছে। পাসওয়ার্ড বা Google দিয়ে প্রবেশ করুন।'
     };
   }
 }

@@ -71,7 +71,7 @@ export const GuardianDashboard: React.FC = () => {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'overview' | 'profile' | 'requests' | 'shortlist' | 'applications' | 'demos' | 'confirmations' | 'attendance' | 'payments' | 'messages' | 'progress' | 'reviews' | 'notices' | 'referrals'>('overview');
   const [reviewModalOpen, setReviewModalOpen] = useState(false);
-  const [selectedTutorForReview, setSelectedTutorForReview] = useState<string>('tut_01');
+  const [selectedTutorForReview, setSelectedTutorForReview] = useState<string>('');
   const [ratingScore, setRatingScore] = useState(5);
   const [reviewComment, setReviewComment] = useState('');
   const [reviewSuccess, setReviewSuccess] = useState(false);
@@ -287,8 +287,10 @@ export const GuardianDashboard: React.FC = () => {
 
   const handleReviewSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const targetTutorId = selectedTutorForReview || myConfirmations[0]?.tutorId || '';
+    if (!targetTutorId) return;
     store.submitReview({
-      tutorId: selectedTutorForReview,
+      tutorId: targetTutorId,
       guardianId: guardianId,
       guardianName: currentUser?.name || 'Guardian',
       rating: ratingScore,
@@ -2041,6 +2043,34 @@ export const GuardianDashboard: React.FC = () => {
               </div>
             ) : (
               <form onSubmit={handleReviewSubmit} className="space-y-4 text-xs">
+                <div>
+                  <label className="font-semibold text-slate-900 block mb-1">
+                    {language === 'bn' ? 'শিক্ষক নির্বাচন করুন' : 'Select Tutor'} *
+                  </label>
+                  <select
+                    required
+                    value={selectedTutorForReview || myConfirmations[0]?.tutorId || ''}
+                    onChange={(e) => setSelectedTutorForReview(e.target.value)}
+                    className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white text-xs"
+                  >
+                    <option value="">
+                      {language === 'bn' ? '-- শিক্ষক বেছে নিন --' : '-- Choose Tutor --'}
+                    </option>
+                    {myConfirmations.map((c) => (
+                      <option key={`conf-${c.id}`} value={c.tutorId}>
+                        {c.tutorName} ({c.studentName || 'Confirmed Tuition'})
+                      </option>
+                    ))}
+                    {storeState.tutors
+                      .filter(t => t.verificationStatus === 'verified' && !myConfirmations.some(c => c.tutorId === t.id))
+                      .map((t) => (
+                        <option key={`tut-${t.id}`} value={t.id}>
+                          {t.fullName} ({t.university || t.district || 'Verified Tutor'})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
                 <div>
                   <label className="font-semibold text-slate-900 block mb-1">Star Rating (১ থেকে ৫ স্টার)</label>
                   <div className="flex items-center gap-2">

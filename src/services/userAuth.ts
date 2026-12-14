@@ -4,9 +4,10 @@ import {
   sendPasswordResetEmail,
   signOut
 } from 'firebase/auth';
-import { auth } from './firebase';
+import { collection, getDocs, limit, query, where } from 'firebase/firestore';
+import { auth, db } from './firebase';
 import { store } from './store';
-import { User } from '../types';
+import { TutorProfile, User } from '../types';
 
 export type PublicRegistrableRole = 'guardian' | 'tutor';
 
@@ -358,8 +359,8 @@ export async function registerUserAccount(params: {
 }
 
 /**
- * Authenticates a Guardian or Tutor account via Firebase Authentication + salted hash verification.
- * Strictly refuses silent admin elevation (admins must verify via AdminAuthBarrier).
+ * Authenticates a Guardian or Tutor account via Firebase Authentication first (so Firestore
+ * UID-scoped rules unlock cleanly on any device) with safe fallback for legacy salted-hash records.
  */
 export async function loginUserAccount(params: {
   identifier: string;
@@ -391,28 +392,164 @@ export async function loginUserAccount(params: {
 
   const parsed = parseAuthIdentifier(trimmedId);
   const lookupKey = parsed.valid ? parsed.normalizedValue : trimmedId;
-  const matched = store.findUserByPhoneOrEmail(lookupKey);
+  let matched = store.findUserByPhoneOrEmail(lookupKey);
 
-  if (!matched) {
-    // Also check if user exists directly in Firebase Auth but not synced yet locally
-    if (parsed.valid) {
-      try {
-        await signInWithEmailAndPassword(auth, parsed.firebaseAuthEmail, password);
-      } catch {
-        // Ignore error and show standard not-found message
-      }
-    }
-    return {
-      success: false,
-      error: 'এই মোবাইল নম্বর বা Gmail-এ কোনো অ্যাকাউন্ট পাওয়া যায়নি। সঠিক তথ্য দিন অথবা নতুন অ্যাকাউন্ট খুলুন।'
-    };
-  }
-
-  if (matched.role === 'admin') {
+  if (matched?.role === 'admin') {
     return {
       success: false,
       requiresAdminBarrier: true,
       error: 'অ্যাডমিন অ্যাকাউন্টে প্রবেশের জন্য অ্যাডমিন ভেরিফিকেশন প্রয়োজন।'
+    };
+  }
+
+  const authEmail = matched?.authEmail || (parsed.valid ? parsed.firebaseAuthEmail : '');
+
+  if (authEmail) {
+    try {
+      const cred = await signInWithEmailAndPassword(auth, authEmail, password);
+      const fbUid = cred.user.uid;
+
+      // Query Firestore for the authenticated user's own profile & tutor profile
+      let fbUser: User | undefined;
+      let fbTutor: TutorProfile | null = null;
+      try {
+        const userSnap = await getDocs(
+          query(collection(db, 'users'), where('firebaseUid', '==', fbUid), limit(5))
+        );
+        if (!userSnap.empty) {
+          const docData = userSnap.docs[0].data() as any;
+          fbUser = { ...docData, id: docData.id || userSnap.docs[0].id } as User;
+        }
+      } catch {
+        // Fallback to local store user if network temporarily offline
+      }
+
+      const resolvedUser = fbUser || matched;
+      if (resolvedUser?.role === 'admin') {
+        await signOut(auth).catch(() => {});
+        return {
+          success: false,
+          requiresAdminBarrier: true,
+          error: 'অ্যাডমিন অ্যাকাউন্টে প্রবেশের জন্য অ্যাডমিন ভেরিফিকেশন প্রয়োজন।'
+        };
+      }
+
+      if (resolvedUser?.status === 'suspended') {
+        await signOut(auth).catch(() => {});
+        return {
+          success: false,
+          error: 'আপনার অ্যাকাউন্টটি সাময়িকভাবে স্থগিত করা হয়েছে। সহায়তার জন্য TutorHat সাপোর্টে যোগাযোগ করুন।'
+        };
+      }
+
+      if (resolvedUser) {
+        if (resolvedUser.role === 'tutor') {
+          try {
+            const tutorSnap = await getDocs(
+              query(collection(db, 'tutors'), where('firebaseUid', '==', fbUid), limit(5))
+            );
+            if (!tutorSnap.empty) {
+              const tData = tutorSnap.docs[0].data() as any;
+              fbTutor = { ...tData, id: tData.id || tutorSnap.docs[0].id } as TutorProfile;
+            }
+          } catch {}
+        }
+
+        const hydratedUser: User = {
+          ...resolvedUser,
+          firebaseUid: fbUid,
+          authEmail,
+          firebaseAuthSynced: true,
+          authProvider: parsed.kind === 'email' ? 'firebase_email' : 'firebase_phone_mapped',
+          lastActiveAt: new Date().toISOString()
+        };
+        store.hydrateSignedInUser(hydratedUser, fbTutor);
+        store.updateUser(hydratedUser.id, {
+          firebaseUid: fbUid,
+          authEmail,
+          firebaseAuthSynced: true,
+          authProvider: hydratedUser.authProvider,
+          lastActiveAt: hydratedUser.lastActiveAt
+        });
+        return {
+          success: true,
+          user: store.getUserById(hydratedUser.id) || hydratedUser
+        };
+      }
+
+      return {
+        success: false,
+        error: 'এই অ্যাকাউন্টের প্রোফাইল তথ্য খুঁজে পাওয়া যায়নি। নতুন করে রেজিস্ট্রেশন করুন অথবা সাপোর্টে যোগাযোগ করুন।'
+      };
+    } catch (fbErr: any) {
+      const code = fbErr?.code || '';
+      if (code === 'auth/too-many-requests') {
+        return {
+          success: false,
+          error: 'অনেকবার ভুল পাসওয়ার্ড চেষ্টা করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন অথবা Forgot Password ব্যবহার করুন।'
+        };
+      }
+      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+        if (matched && !matched.firebaseAuthSynced && matched.passwordHash) {
+          const localOk = await verifyPasswordSecure(password, matched.passwordHash, matched.passwordSalt);
+          if (localOk) {
+            if (matched.status === 'suspended') {
+              return {
+                success: false,
+                error: 'আপনার অ্যাকাউন্টটি সাময়িকভাবে স্থগিত করা হয়েছে। সহায়তার জন্য TutorHat সাপোর্টে যোগাযোগ করুন।'
+              };
+            }
+            store.updateUser(matched.id, { lastActiveAt: new Date().toISOString() });
+            return { success: true, user: store.getUserById(matched.id) || matched };
+          }
+        }
+        return {
+          success: false,
+          error: 'ভুল ইমেইল/মোবাইল নম্বর অথবা পাসওয়ার্ড! সঠিক তথ্য দিন অথবা "Forgot Password?" ব্যবহার করুন।'
+        };
+      }
+      if (code === 'auth/user-not-found') {
+        if (!matched) {
+          return {
+            success: false,
+            error: 'এই মোবাইল নম্বর বা Gmail-এ কোনো অ্যাকাউন্ট পাওয়া যায়নি। সঠিক তথ্য দিন অথবা নতুন অ্যাকাউন্ট খুলুন।'
+          };
+        }
+        if (matched.status === 'suspended') {
+          return {
+            success: false,
+            error: 'আপনার অ্যাকাউন্টটি সাময়িকভাবে স্থগিত করা হয়েছে। সহায়তার জন্য TutorHat সাপোর্টে যোগাযোগ করুন।'
+          };
+        }
+        const localOk = await verifyPasswordSecure(password, matched.passwordHash, matched.passwordSalt);
+        if (!localOk) {
+          return {
+            success: false,
+            error: 'ভুল পাসওয়ার্ড! সঠিক পাসওয়ার্ড লিখুন অথবা "Forgot Password?" ব্যবহার করুন।'
+          };
+        }
+        try {
+          const enrollCred = await createUserWithEmailAndPassword(auth, authEmail, password);
+          store.updateUser(matched.id, {
+            firebaseUid: enrollCred.user.uid,
+            authEmail,
+            firebaseAuthSynced: true,
+            authProvider: parsed.kind === 'email' ? 'firebase_email' : 'firebase_phone_mapped',
+            lastActiveAt: new Date().toISOString()
+          });
+          return { success: true, user: store.getUserById(matched.id) || matched };
+        } catch {
+          // Fall through to salted-hash session if Console Email/Password disabled
+        }
+      }
+      // For auth/operation-not-allowed or network offline fallback, evaluate local salted hash if matched exists
+    }
+  }
+
+  if (!matched) {
+    return {
+      success: false,
+      error: 'এই মোবাইল নম্বর বা Gmail-এ কোনো অ্যাকাউন্ট পাওয়া যায়নি। সঠিক তথ্য দিন অথবা নতুন অ্যাকাউন্ট খুলুন।'
     };
   }
 
@@ -423,81 +560,22 @@ export async function loginUserAccount(params: {
     };
   }
 
-  const authEmail = matched.authEmail || (parsed.valid ? parsed.firebaseAuthEmail : '');
-  let verifiedViaFirebase = false;
-
-  if (authEmail) {
-    try {
-      const cred = await signInWithEmailAndPassword(auth, authEmail, password);
-      verifiedViaFirebase = true;
-      // Opportunistically upgrade legacy/unsynced user hash & UID
-      if (!matched.firebaseAuthSynced || !matched.firebaseUid) {
-        const nextSalt = matched.passwordSalt || generateSalt();
-        const nextHash = await hashPasswordSecure(password, nextSalt);
-        store.updateUser(matched.id, {
-          firebaseUid: cred.user.uid,
-          authEmail,
-          firebaseAuthSynced: true,
-          authProvider: parsed.kind === 'email' ? 'firebase_email' : 'firebase_phone_mapped',
-          passwordSalt: nextSalt,
-          passwordHash: nextHash
-        });
-      }
-    } catch (fbErr: any) {
-      const code = fbErr?.code || '';
-      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
-        // If synced to Firebase Auth, Firebase is authoritative unless user reset locally; verify salted hash too
-        const localOk = await verifyPasswordSecure(password, matched.passwordHash, matched.passwordSalt);
-        if (!localOk) {
-          return {
-            success: false,
-            error: 'ভুল পাসওয়ার্ড! সঠিক পাসওয়ার্ড লিখুন অথবা "Forgot Password?" ব্যবহার করুন।'
-          };
-        }
-      } else if (code === 'auth/user-not-found' && matched.passwordHash) {
-        // User registered while Firebase Console Email/Password was disabled; try enrolling now if password matches local salted hash
-        const localOk = await verifyPasswordSecure(password, matched.passwordHash, matched.passwordSalt);
-        if (!localOk) {
-          return {
-            success: false,
-            error: 'ভুল পাসওয়ার্ড! সঠিক পাসওয়ার্ড লিখুন অথবা "Forgot Password?" ব্যবহার করুন।'
-          };
-        }
-        try {
-          const enrollCred = await createUserWithEmailAndPassword(auth, authEmail, password);
-          verifiedViaFirebase = true;
-          store.updateUser(matched.id, {
-            firebaseUid: enrollCred.user.uid,
-            authEmail,
-            firebaseAuthSynced: true,
-            authProvider: parsed.kind === 'email' ? 'firebase_email' : 'firebase_phone_mapped'
-          });
-        } catch {
-          // Still pending Firebase Console activation; fallback to verified local salted hash
-        }
-      }
-    }
+  const localVerified = await verifyPasswordSecure(password, matched.passwordHash, matched.passwordSalt);
+  if (!localVerified) {
+    return {
+      success: false,
+      error: 'ভুল পাসওয়ার্ড! সঠিক পাসওয়ার্ড লিখুন অথবা "Forgot Password?" ব্যবহার করুন।'
+    };
   }
 
-  if (!verifiedViaFirebase) {
-    const localVerified = await verifyPasswordSecure(password, matched.passwordHash, matched.passwordSalt);
-    if (!localVerified) {
-      return {
-        success: false,
-        error: 'ভুল পাসওয়ার্ড! সঠিক পাসওয়ার্ড লিখুন অথবা "Forgot Password?" ব্যবহার করুন।'
-      };
-    }
-
-    // Upgrade legacy plaintext user record to salted PBKDF2 hash transparently on successful login
-    if (matched.passwordHash && !matched.passwordSalt) {
-      const newSalt = generateSalt();
-      const newHash = await hashPasswordSecure(password, newSalt);
-      store.updateUser(matched.id, {
-        passwordSalt: newSalt,
-        passwordHash: newHash,
-        authEmail: authEmail || undefined
-      });
-    }
+  if (matched.passwordHash && !matched.passwordSalt) {
+    const newSalt = generateSalt();
+    const newHash = await hashPasswordSecure(password, newSalt);
+    store.updateUser(matched.id, {
+      passwordSalt: newSalt,
+      passwordHash: newHash,
+      authEmail: authEmail || undefined
+    });
   }
 
   store.updateUser(matched.id, { lastActiveAt: new Date().toISOString() });

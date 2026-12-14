@@ -65,7 +65,8 @@ import {
   clearAdminSession,
   registerWebAuthnPasskey,
   verifyAdminPin,
-  hashPin
+  hashPin,
+  hashPassword
 } from '../../services/adminAuth';
 import { AdminAuthBarrier } from '../../components/admin/AdminAuthBarrier';
 import { AdminTutorKycReviewModal } from '../../components/admin/AdminTutorKycReviewModal';
@@ -241,7 +242,9 @@ export const AdminDashboard: React.FC = () => {
       | 'notice'
       | 'admin'
       | 'progress_report'
-      | 'clear_all_data';
+      | 'clear_all_data'
+      | 'suspend_admin'
+      | 'clean_test_data';
     id: string;
     label: string;
   } | null>(null);
@@ -791,6 +794,22 @@ export const AdminDashboard: React.FC = () => {
     } else if (type === 'clear_all_data') {
       store.clearDemoData();
       showAdminToast('✓ সকল টেস্ট ও ডেমো ডেটা সম্পূর্ণভাবে ক্লাউড ও লোকাল থেকে মুছে ফেলা হয়েছে।');
+    } else if (type === 'suspend_admin') {
+      store.updateAdminStatus(id, 'suspended', currentUser.name);
+      setAdminActionMsg(`✓ অ্যাডমিনের এক্সেস স্থগিত করা হয়েছে।`);
+      setTimeout(() => setAdminActionMsg(''), 4000);
+    } else if (type === 'clean_test_data') {
+      setIsCleaningTestData(true);
+      store.cleanOnlyTestAndDemoData()
+        .then((result) => {
+          showAdminToast(`✓ সফলভাবে ${result.deletedTestCount} টি টেস্ট রেকর্ড মুছে ফেলা হয়েছে। বাস্তব ইউজার সংরক্ষিত।`);
+        })
+        .catch(() => {
+          showAdminToast('⚠️ টেস্ট ডেটা পরিষ্কার করতে সমস্যা হয়েছে।');
+        })
+        .finally(() => {
+          setIsCleaningTestData(false);
+        });
     }
     setDeleteConfirmItem(null);
   };
@@ -823,7 +842,7 @@ export const AdminDashboard: React.FC = () => {
   };
 
   // Change Admin Strong Password
-  const handleChangeAdminPassword = (e: React.FormEvent) => {
+  const handleChangeAdminPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setPasswordChangeError('');
     setPasswordChangeMsg('');
@@ -853,15 +872,19 @@ export const AdminDashboard: React.FC = () => {
       return;
     }
 
+    const salt = settings.adminSecurity?.adminPinSalt || 'tutorhat_sec_salt_';
+    const hashedPassword = await hashPassword(newAdminPassword, salt);
+
     store.updateSettings({
       adminSecurity: {
         ...settings.adminSecurity,
         requireStrongPassword: true,
-        adminPasswordHash: newAdminPassword
+        adminPinSalt: salt,
+        adminPasswordHash: hashedPassword
       }
     });
 
-    setPasswordChangeMsg('✓ এডমিন স্ট্রং পাসওয়ার্ড সফলভাবে হালনাগাদ করা হয়েছে!');
+    setPasswordChangeMsg('✓ এডমিন স্ট্রং পাসওয়ার্ড এনক্রিপ্ট করে সফলভাবে হালনাগাদ করা হয়েছে!');
     setNewAdminPassword('');
     setConfirmAdminPassword('');
     setTimeout(() => setPasswordChangeMsg(''), 4000);
@@ -4344,11 +4367,11 @@ export const AdminDashboard: React.FC = () => {
                             type="button"
                             disabled={isCurrentAdmin}
                             onClick={() => {
-                              if (window.confirm(`Are you sure you want to suspend access for admin ${admin.name}?`)) {
-                                store.updateAdminStatus(admin.id, 'suspended', currentUser.name);
-                                setAdminActionMsg(`✓ অ্যাডমিন ${admin.name}-এর এক্সেস স্থগিত করা হয়েছে।`);
-                                setTimeout(() => setAdminActionMsg(''), 4000);
-                              }
+                              setDeleteConfirmItem({
+                                type: 'suspend_admin',
+                                id: admin.id,
+                                label: `অ্যাডমিন ${admin.name} (${admin.email}) - এর অ্যাক্সেস স্থগিত করুন`
+                              });
                             }}
                             className={`px-3 py-1.5 rounded-lg font-semibold transition ${
                               isCurrentAdmin 
@@ -4604,7 +4627,7 @@ export const AdminDashboard: React.FC = () => {
                       maxLength={4}
                       value={currentPinInput}
                       onChange={e => setCurrentPinInput(e.target.value.replace(/\D/g, ''))}
-                      placeholder="বর্তমান ৪-ডিজিটের পিন (ডিফল্ট: 2026)"
+                      placeholder="বর্তমান ৪-ডিজিটের পিন লিখুন"
                       className="w-full p-2 bg-white/15 border border-white/20 rounded-lg text-white text-xs placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-amber-400 font-mono tracking-widest"
                     />
                     <input
@@ -4815,30 +4838,16 @@ export const AdminDashboard: React.FC = () => {
                       <button
                         type="button"
                         disabled={isCleaningTestData || testStats.totalTestRecords === 0}
-                        onClick={async () => {
+                        onClick={() => {
                           if (testStats.totalTestRecords === 0) {
                             showAdminToast('✓ সিস্টেমে কোনো টেস্ট বা ডেমো রেকর্ড নেই।');
                             return;
                           }
-                          const confirmed = window.confirm(
-                            `আপনি কি শনাক্তকৃত ${testStats.totalTestRecords} টি টেস্ট ও ডেমো রেকর্ড ক্লাউড ফায়ারবেস ও লোকাল স্টোরেজ থেকে মুছে ফেলতে চান?\n\n` +
-                            `• টেস্ট রিকোয়েস্ট: ${testStats.testRequests.length} টি\n` +
-                            `• টেস্ট টিউটর: ${testStats.testTutors.length} টি\n` +
-                            `• টেস্ট জব: ${testStats.testJobs.length} টি\n` +
-                            `• টেস্ট আবেদন: ${testStats.testApplications.length} টি\n\n` +
-                            `নিশ্চিতকরণ: সমস্ত বাস্তব অভিভাবক ও টিউটরের তথ্য (${testStats.totalRealRecords} টি রেকর্ড) অক্ষত থাকবে।`
-                          );
-                          if (!confirmed) return;
-
-                          setIsCleaningTestData(true);
-                          try {
-                            const result = await store.cleanOnlyTestAndDemoData();
-                            showAdminToast(`✓ সফলভাবে ${result.deletedTestCount} টি টেস্ট রেকর্ড মুছে ফেলা হয়েছে। বাস্তব ইউজার সংরক্ষিত।`);
-                          } catch (err) {
-                            showAdminToast('⚠️ টেস্ট ডেটা পরিষ্কার করতে সমস্যা হয়েছে।');
-                          } finally {
-                            setIsCleaningTestData(false);
-                          }
+                          setDeleteConfirmItem({
+                            type: 'clean_test_data',
+                            id: 'test_records',
+                            label: `${testStats.totalTestRecords} টি টেস্ট/ডেমো রেকর্ড (বাস্তব ${testStats.totalRealRecords} টি রেকর্ড অক্ষত থাকবে)`
+                          });
                         }}
                         className={`px-4 py-2.5 rounded-xl font-bold text-sm flex items-center gap-2 cursor-pointer transition ${
                           testStats.totalTestRecords > 0

@@ -46,6 +46,8 @@ export const AdminTutorKycReviewModal: React.FC<AdminTutorKycReviewModalProps> =
   );
   const [adminNotes, setAdminNotes] = useState(tutor.verificationNotes || '');
   const [rejectionReason, setRejectionReason] = useState(tutor.rejectionReason || '');
+  const [modalError, setModalError] = useState('');
+  const [confirmSuspendOpen, setConfirmSuspendOpen] = useState(false);
   const [zoomImage, setZoomImage] = useState<{ url: string; title: string } | null>(null);
 
   const overallCompletion = calculateOverallTutorProfileCompletion(tutor);
@@ -55,6 +57,7 @@ export const AdminTutorKycReviewModal: React.FC<AdminTutorKycReviewModalProps> =
     : (tutor.tutorCategory ? [tutor.tutorCategory] : []);
 
   const handleApprove = () => {
+    setModalError('');
     store.reviewTutorKycVerification(tutor.id, {
       status: 'verified',
       isNidVerified,
@@ -71,10 +74,11 @@ export const AdminTutorKycReviewModal: React.FC<AdminTutorKycReviewModalProps> =
 
   const handleReject = () => {
     if (!rejectionReason.trim()) {
-      alert('দয়া করে রিজেকশনের কারণ লিখুন যাতে টিউটর তা সংশোধন করতে পারেন।');
+      setModalError('দয়া করে রিজেকশনের কারণ লিখুন যাতে টিউটর তা সংশোধন করতে পারেন।');
       return;
     }
 
+    setModalError('');
     store.reviewTutorKycVerification(tutor.id, {
       status: 'rejected',
       isNidVerified: false,
@@ -90,12 +94,11 @@ export const AdminTutorKycReviewModal: React.FC<AdminTutorKycReviewModalProps> =
     onClose();
   };
 
-  const handleSuspend = () => {
-    if (confirm('আপনি কি এই টিউটরের ভেরিফাইড স্ট্যাটাস সাময়িকভাবে স্থগিত করতে চান?')) {
-      store.setTutorVerificationStatus(tutor.id, 'suspended', 'অ্যাডমিন পর্যালোচনায় সাময়িক স্থগিত');
-      if (onSuccess) onSuccess();
-      onClose();
-    }
+  const handleSuspendConfirm = () => {
+    store.setTutorVerificationStatus(tutor.id, 'suspended', 'অ্যাডমিন পর্যালোচনায় সাময়িক স্থগিত');
+    setConfirmSuspendOpen(false);
+    if (onSuccess) onSuccess();
+    onClose();
   };
 
   return (
@@ -508,17 +511,44 @@ export const AdminTutorKycReviewModal: React.FC<AdminTutorKycReviewModalProps> =
           </div>
         </div>
 
+        {/* Inline Modal Error */}
+        {modalError && (
+          <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-800 text-xs font-medium flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{modalError}</span>
+          </div>
+        )}
+
         {/* Action Buttons */}
         <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t border-slate-100">
           <div>
-            {tutor.verificationStatus === 'verified' && (
+            {tutor.verificationStatus === 'verified' && !confirmSuspendOpen && (
               <button
                 type="button"
-                onClick={handleSuspend}
+                onClick={() => setConfirmSuspendOpen(true)}
                 className="text-xs text-rose-600 hover:text-rose-800 font-semibold underline cursor-pointer"
               >
                 ভেরিফিকেশন সাময়িক স্থগিত করুন
               </button>
+            )}
+            {confirmSuspendOpen && (
+              <div className="flex items-center gap-2 bg-rose-50 border border-rose-200 px-3 py-1.5 rounded-xl text-xs">
+                <span className="font-semibold text-rose-800">স্থগিত নিশ্চিত করবেন?</span>
+                <button
+                  type="button"
+                  onClick={handleSuspendConfirm}
+                  className="px-2.5 py-1 bg-rose-600 text-white rounded-lg font-bold cursor-pointer"
+                >
+                  হ্যাঁ, স্থগিত করুন
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmSuspendOpen(false)}
+                  className="px-2 py-1 text-slate-600 hover:bg-white rounded-lg cursor-pointer"
+                >
+                  বাতিল
+                </button>
+              </div>
             )}
           </div>
 

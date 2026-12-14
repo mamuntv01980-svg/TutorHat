@@ -33,15 +33,33 @@ import heroImg from '../assets/images/hero_bangladesh_tutoring_1791378378802.jpg
 import tutorProfileImg from '../assets/images/tutor_graduate_profile_1791378392899.jpg';
 import guardianStudyImg from '../assets/images/guardian_student_study_1791378404986.jpg';
 
-import { db, testConnection, uploadTutorPhoto, uploadProfilePhoto } from './firebase';
-import { 
-  collection, 
-  doc, 
-  setDoc, 
-  deleteDoc, 
-  getDocs, 
-  onSnapshot 
+import {
+  db,
+  auth,
+  testConnection,
+  uploadTutorPhoto,
+  uploadProfilePhoto,
+  handleFirestoreError,
+  OperationType
+} from './firebase';
+import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDoc,
+  setDoc,
+  deleteDoc,
+  onSnapshot,
+  query,
+  where,
+  limit,
+  Unsubscribe
 } from 'firebase/firestore';
+import {
+  isAuthorizedAdminEmail,
+  ensureAdminRegistryDoc,
+  getAdminServerToken
+} from './adminAuth';
 
 export { heroImg, tutorProfileImg, guardianStudyImg };
 
@@ -75,8 +93,8 @@ const DEFAULT_SETTINGS: SystemSettings = {
   },
   adminSecurity: {
     requireStrongPassword: false,
-    adminPasswordHash: '5078',
-    adminPinHash: '9ba5b4d71a7b4455e4230a991e795c0fd2d91c179ee0671b7add49cf9be962fb',
+    adminPasswordHash: '',
+    adminPinHash: '',
     adminPinSalt: 'tutorhat_sec_salt_',
     biometricPasskeyRegistered: false,
     twoFactorEnabled: false,
@@ -84,7 +102,7 @@ const DEFAULT_SETTINGS: SystemSettings = {
     lockoutDurationMinutes: 15,
     adminAccountConfigured: true,
     primaryAdminName: 'Super Admin Mamun',
-    primaryAdminEmail: 'admin@tutorhat.com',
+    primaryAdminEmail: 'mamuntv01980@gmail.com',
     primaryAdminPhone: '01752617360'
   }
 };
@@ -93,7 +111,7 @@ const INITIAL_USERS: User[] = [
   {
     id: 'user_admin_01',
     name: 'Super Admin Mamun',
-    email: 'admin@tutorhat.com',
+    email: 'mamuntv01980@gmail.com',
     phone: '01752617360',
     role: 'admin',
     adminRoleLevel: 'super_admin',
@@ -536,17 +554,43 @@ class Store {
   private listeners: Set<() => void> = new Set();
 
   private isFirestoreInitialized = false;
+  private publicListenersAttached = false;
+  private publicUnsubs: Unsubscribe[] = [];
+  private roleUnsubs: Unsubscribe[] = [];
+  private currentAuthUid: string | null = null;
+  private currentIsAdmin = false;
+
+  // Scoped caches for seamless merging without losing private owner fields
+  private publicVerifiedTutors: TutorProfile[] = [];
+  private privateOwnTutors: TutorProfile[] = [];
+  private publicPublishedJobs: TuitionJob[] = [];
+  private ownJobs: TuitionJob[] = [];
+  private tutorOwnApps: JobApplication[] = [];
+  private guardianOwnApps: JobApplication[] = [];
+  private publicApprovedReviews: ReviewRecord[] = [];
+  private ownReviews: ReviewRecord[] = [];
+
   private firestoreSynced: Record<string, boolean> = {
     requests: false,
     tutors: false,
+    public_tutors: false,
     jobs: false,
     applications: false,
     users: false,
     demos: false,
     confirmations: false,
+    attendance: false,
     payments: false,
     certificates: false,
-    reviews: false
+    reviews: false,
+    notices: false,
+    messages: false,
+    notifications: false,
+    referrals: false,
+    progress_reports: false,
+    chat_conversations: false,
+    chat_messages: false,
+    settings: false
   };
 
   constructor() {
@@ -559,11 +603,166 @@ class Store {
       // 1. Initialize real-time Firebase Firestore synchronization (Source of Truth)
       this.initFirestoreSync();
 
-      // 2. Sync server fallback only if Firestore has not yet delivered data
+      // 2. Sync public/authorized server fallback only when Firestore has not yet delivered data
       this.syncWithServer();
-      setInterval(() => this.syncWithServer(), 15000);
+      setInterval(() => this.syncWithServer(), 20000);
       window.addEventListener('focus', () => this.syncWithServer());
     }
+  }
+
+  private getAuthHeaders(): Record<string, string> {
+    const token = getAdminServerToken();
+    return token
+      ? { 'Content-Type': 'application/json', 'x-admin-token': token }
+      : { 'Content-Type': 'application/json' };
+  }
+
+  private resolveFirebaseUid(appUserId?: string): string | undefined {
+    if (!appUserId) return auth.currentUser?.uid || undefined;
+    const foundUser = this.state.users.find(u => u.id === appUserId || u.firebaseUid === appUserId);
+    if (foundUser?.firebaseUid) return foundUser.firebaseUid;
+    if (appUserId === auth.currentUser?.uid) return auth.currentUser.uid;
+    const foundTutor = this.state.tutors.find(t => t.id === appUserId || t.userId === appUserId);
+    if (foundTutor?.firebaseUid) return foundTutor.firebaseUid;
+    return undefined;
+  }
+
+  public toPublicTutorProjection(tutor: TutorProfile): Partial<TutorProfile> {
+    return {
+      id: tutor.id,
+      userId: tutor.userId,
+      fullName: tutor.fullName || '',
+      photo: tutor.photo || '',
+      gender: tutor.gender || 'male',
+      district: tutor.district || '',
+      area: tutor.area || '',
+      preferredAreas: Array.isArray(tutor.preferredAreas) ? tutor.preferredAreas : [],
+      aboutMe: tutor.aboutMe || '',
+      tutorCategory: tutor.tutorCategory || 'general',
+      selectedCategories: Array.isArray(tutor.selectedCategories) ? tutor.selectedCategories : [],
+      categoryCompletion: tutor.categoryCompletion || {},
+      madrasaDetails: tutor.madrasaDetails,
+      university: tutor.university || '',
+      department: tutor.department || '',
+      programDegree: tutor.programDegree || '',
+      admissionYear: tutor.admissionYear || '',
+      currentYearSemester: tutor.currentYearSemester || '',
+      institution: tutor.institution || '',
+      ssc: tutor.ssc,
+      hsc: tutor.hsc,
+      teachingExperienceYears: Number(tutor.teachingExperienceYears || 0),
+      teachingMethod: tutor.teachingMethod || '',
+      preferredClasses: Array.isArray(tutor.preferredClasses) ? tutor.preferredClasses : [],
+      preferredSubjects: Array.isArray(tutor.preferredSubjects) ? tutor.preferredSubjects : [],
+      preferredMediums: Array.isArray(tutor.preferredMediums) ? tutor.preferredMediums : [],
+      categories: Array.isArray(tutor.categories) ? tutor.categories : [],
+      onlineTeaching: Boolean(tutor.onlineTeaching),
+      homeTuition: Boolean(tutor.homeTuition),
+      coachingGroupTuition: Boolean(tutor.coachingGroupTuition),
+      availableDays: Array.isArray(tutor.availableDays) ? tutor.availableDays : [],
+      availableTime: tutor.availableTime || '',
+      expectedSalary: Number(tutor.expectedSalary || 0),
+      preferredStudentGender: tutor.preferredStudentGender || 'any',
+      preferredClassLevel: tutor.preferredClassLevel || '',
+      verificationStatus: tutor.verificationStatus,
+      completionPercentage: Number(tutor.completionPercentage || 0),
+      rating: Number(tutor.rating || 5.0),
+      totalReviews: Number(tutor.totalReviews || 0),
+      featured: Boolean(tutor.featured),
+      badgeLevel: tutor.badgeLevel,
+      trustScore: tutor.trustScore,
+      isNidVerified: Boolean(tutor.isNidVerified),
+      isStudentIdVerified: Boolean(tutor.isStudentIdVerified),
+      isAcademicVerified: Boolean(tutor.isAcademicVerified),
+      verifiedDate: tutor.verifiedDate,
+      createdAt: tutor.createdAt
+    };
+  }
+
+  private normalizeTutorDoc(id: string, data: any): TutorProfile {
+    return {
+      ...data,
+      id: id || data.id,
+      preferredAreas: Array.isArray(data.preferredAreas) ? data.preferredAreas : [],
+      preferredSubjects: Array.isArray(data.preferredSubjects) ? data.preferredSubjects : [],
+      preferredClasses: Array.isArray(data.preferredClasses) ? data.preferredClasses : [],
+      preferredMediums: Array.isArray(data.preferredMediums) ? data.preferredMediums : [],
+      categories: Array.isArray(data.categories) ? data.categories : [],
+      availableDays: Array.isArray(data.availableDays) ? data.availableDays : [],
+      selectedCategories: Array.isArray(data.selectedCategories) ? data.selectedCategories : undefined,
+      categoryCvs: data.categoryCvs && typeof data.categoryCvs === 'object' ? data.categoryCvs : undefined,
+      categoryCompletion: data.categoryCompletion && typeof data.categoryCompletion === 'object' ? data.categoryCompletion : undefined,
+      customSubjects: Array.isArray(data.customSubjects) ? data.customSubjects : [],
+      customClasses: Array.isArray(data.customClasses) ? data.customClasses : [],
+      customMediums: Array.isArray(data.customMediums) ? data.customMediums : []
+    } as TutorProfile;
+  }
+
+  private normalizeRequestDoc(id: string, data: any): TuitionRequest {
+    return {
+      ...data,
+      id: id || data.id,
+      subjects: Array.isArray(data.subjects) ? data.subjects : [],
+      preferredDays: Array.isArray(data.preferredDays) ? data.preferredDays : [],
+      customSubjects: Array.isArray(data.customSubjects) ? data.customSubjects : [],
+      guardianName: data.guardianName || 'Guardian',
+      phone: data.phone || data.guardianPhone || '',
+      studentClass: data.studentClass || 'Class 9',
+      medium: data.medium || 'Bangla Medium',
+      area: data.area || 'Dhanmondi',
+      location: data.location || data.area || 'Dhaka',
+      monthlyBudget: typeof data.monthlyBudget === 'number' ? data.monthlyBudget : (Number(data.monthlyBudget) || 0),
+      status: data.status || 'pending',
+      createdAt: data.createdAt || new Date().toISOString()
+    } as TuitionRequest;
+  }
+
+  private normalizeJobDoc(id: string, data: any): TuitionJob {
+    return {
+      ...data,
+      id: id || data.id,
+      subjects: Array.isArray(data.subjects) ? data.subjects : [],
+      classLevel: data.classLevel || 'Class 9',
+      medium: data.medium || 'Bangla Medium',
+      area: data.area || 'Dhanmondi',
+      district: data.district || 'Dhaka',
+      status: data.status || 'published',
+      salary: typeof data.salary === 'number' ? data.salary : (Number(data.salary) || 0),
+      totalApplications: typeof data.totalApplications === 'number' ? data.totalApplications : 0
+    } as TuitionJob;
+  }
+
+  private mergeScopedTutors(): void {
+    const map = new Map<string, TutorProfile>();
+    this.publicVerifiedTutors.forEach(t => map.set(t.id, t));
+    // Private own tutor record always takes precedence over public summary
+    this.privateOwnTutors.forEach(t => map.set(t.id, t));
+    this.state.tutors = Array.from(map.values());
+    this.saveState();
+  }
+
+  private mergeScopedJobs(): void {
+    const map = new Map<string, TuitionJob>();
+    this.publicPublishedJobs.forEach(j => map.set(j.id, j));
+    this.ownJobs.forEach(j => map.set(j.id, j));
+    this.state.jobs = Array.from(map.values());
+    this.saveState();
+  }
+
+  private mergeScopedApplications(): void {
+    const map = new Map<string, JobApplication>();
+    this.tutorOwnApps.forEach(a => map.set(a.id, a));
+    this.guardianOwnApps.forEach(a => map.set(a.id, a));
+    this.state.applications = Array.from(map.values());
+    this.saveState();
+  }
+
+  private mergeScopedReviews(): void {
+    const map = new Map<string, ReviewRecord>();
+    this.publicApprovedReviews.forEach(r => map.set(r.id, r));
+    this.ownReviews.forEach(r => map.set(r.id, r));
+    this.state.reviews = Array.from(map.values());
+    this.saveState();
   }
 
   // Real-time Firebase Firestore Synchronizer
@@ -580,155 +779,483 @@ class Store {
     });
   }
 
+  private attachPublicListeners(): void {
+    if (this.publicListenersAttached) return;
+    this.publicListenersAttached = true;
+
+    // 1. Public Settings (phone, WhatsApp, payment numbers, marquee — ZERO adminSecurity)
+    this.publicUnsubs.push(
+      onSnapshot(
+        doc(db, 'settings', 'public'),
+        (snap) => {
+          if (snap.exists()) {
+            const pubData = { ...(snap.data() as any) };
+            delete pubData.adminSecurity;
+            this.firestoreSynced.settings = true;
+            this.state.settings = {
+              ...this.state.settings,
+              ...pubData,
+              adminSecurity: this.state.settings.adminSecurity
+            };
+            this.saveState();
+          }
+        },
+        (err) => {
+          console.warn('[Firestore] public settings listener note:', err?.code || err?.message);
+        }
+      )
+    );
+
+    // 2. Public Published Jobs
+    this.publicUnsubs.push(
+      onSnapshot(
+        query(collection(db, 'jobs'), where('status', '==', 'published'), limit(100)),
+        (snapshot) => {
+          if (this.currentIsAdmin) return;
+          this.firestoreSynced.jobs = true;
+          this.publicPublishedJobs = snapshot.docs.map(d => this.normalizeJobDoc(d.id, d.data()));
+          this.mergeScopedJobs();
+        },
+        (err) => {
+          console.warn('[Firestore] public jobs listener note:', err?.code || err?.message);
+        }
+      )
+    );
+
+    // 3. Public Verified Tutors (sanitized projection without phone/email/NID/KYC)
+    this.publicUnsubs.push(
+      onSnapshot(
+        query(collection(db, 'public_tutors'), where('verificationStatus', '==', 'verified'), limit(100)),
+        (snapshot) => {
+          if (this.currentIsAdmin) return;
+          this.firestoreSynced.public_tutors = true;
+          this.publicVerifiedTutors = snapshot.docs.map(d => this.normalizeTutorDoc(d.id, d.data()));
+          this.mergeScopedTutors();
+        },
+        (err) => {
+          console.warn('[Firestore] public_tutors listener note:', err?.code || err?.message);
+        }
+      )
+    );
+
+    // 4. Public Published Notices
+    this.publicUnsubs.push(
+      onSnapshot(
+        query(collection(db, 'notices'), where('status', '==', 'published'), limit(50)),
+        (snapshot) => {
+          if (this.currentIsAdmin) return;
+          this.firestoreSynced.notices = true;
+          const pubNotices = snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id } as NoticeItem));
+          if (pubNotices.length > 0) {
+            this.state.notices = pubNotices;
+            this.saveState();
+          }
+        },
+        (err) => {
+          console.warn('[Firestore] public notices listener note:', err?.code || err?.message);
+        }
+      )
+    );
+
+    // 5. Public Approved Reviews
+    this.publicUnsubs.push(
+      onSnapshot(
+        query(collection(db, 'reviews'), where('status', '==', 'approved'), limit(100)),
+        (snapshot) => {
+          if (this.currentIsAdmin) return;
+          this.firestoreSynced.reviews = true;
+          this.publicApprovedReviews = snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id } as ReviewRecord));
+          this.mergeScopedReviews();
+        },
+        (err) => {
+          console.warn('[Firestore] public reviews listener note:', err?.code || err?.message);
+        }
+      )
+    );
+  }
+
+  private clearRoleListeners(): void {
+    this.roleUnsubs.forEach(unsub => {
+      try {
+        unsub();
+      } catch {}
+    });
+    this.roleUnsubs = [];
+  }
+
   private setupRealtimeListeners(): void {
     try {
-      // 1. Live Guardian Tuition Requests (Real-time to Admin from all devices)
+      this.attachPublicListeners();
+
+      onAuthStateChanged(auth, async (fbUser: FirebaseUser | null) => {
+        this.clearRoleListeners();
+
+        if (!fbUser) {
+          this.currentAuthUid = null;
+          this.currentIsAdmin = false;
+          this.privateOwnTutors = [];
+          this.ownJobs = [];
+          this.tutorOwnApps = [];
+          this.guardianOwnApps = [];
+          this.ownReviews = [];
+          return;
+        }
+
+        let isAdmin = false;
+        if (isAuthorizedAdminEmail(fbUser.email) && fbUser.emailVerified) {
+          await ensureAdminRegistryDoc(fbUser);
+          isAdmin = true;
+        } else {
+          try {
+            const adminSnap = await getDoc(doc(db, 'admins', fbUser.uid));
+            if (adminSnap.exists() && adminSnap.data()?.active !== false) {
+              isAdmin = true;
+            }
+          } catch {
+            isAdmin = false;
+          }
+        }
+
+        this.currentAuthUid = fbUser.uid;
+        this.currentIsAdmin = isAdmin;
+
+        if (isAdmin) {
+          this.attachAdminListeners();
+        } else {
+          this.attachUserScopedListeners(fbUser.uid);
+        }
+      });
+    } catch (err) {
+      console.warn('[Firestore] setupRealtimeListeners failed:', err);
+    }
+  }
+
+  private attachAdminListeners(): void {
+    // 1. All Tuition Requests
+    this.roleUnsubs.push(
       onSnapshot(collection(db, 'requests'), (snapshot) => {
-        const firestoreReqs = snapshot.docs.map(d => {
-          const data = d.data() as any;
-          return {
-            ...data,
-            id: d.id || data.id,
-            subjects: Array.isArray(data.subjects) ? data.subjects : [],
-            preferredDays: Array.isArray(data.preferredDays) ? data.preferredDays : [],
-            customSubjects: Array.isArray(data.customSubjects) ? data.customSubjects : [],
-            guardianName: data.guardianName || 'Guardian',
-            phone: data.phone || data.guardianPhone || '',
-            studentClass: data.studentClass || 'Class 9',
-            medium: data.medium || 'Bangla Medium',
-            area: data.area || 'Dhanmondi',
-            location: data.location || data.area || 'Dhaka',
-            monthlyBudget: typeof data.monthlyBudget === 'number' ? data.monthlyBudget : (Number(data.monthlyBudget) || 0),
-            status: data.status || 'pending',
-            createdAt: data.createdAt || new Date().toISOString()
-          } as TuitionRequest;
-        });
+        const firestoreReqs = snapshot.docs.map(d => this.normalizeRequestDoc(d.id, d.data()));
         this.firestoreSynced.requests = true;
-        this.state.requests = firestoreReqs.sort((a, b) => 
+        this.state.requests = firestoreReqs.sort((a, b) =>
           new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
         );
         this.saveState();
-        this.notify();
-      }, (err) => console.warn('[Firestore] requests listener note:', err));
+      }, (err) => console.warn('[Firestore] admin requests listener note:', err))
+    );
 
-      // 2. Live Tutor Profiles & CVs
+    // 2. All Tutor Profiles & CVs (auto-sync public_tutors mirror for verified tutors)
+    this.roleUnsubs.push(
       onSnapshot(collection(db, 'tutors'), (snapshot) => {
-        const firestoreTutors = snapshot.docs.map(d => {
-          const data = d.data() as any;
-          return {
-            ...data,
-            id: d.id || data.id,
-            preferredAreas: Array.isArray(data.preferredAreas) ? data.preferredAreas : [],
-            preferredSubjects: Array.isArray(data.preferredSubjects) ? data.preferredSubjects : [],
-            preferredClasses: Array.isArray(data.preferredClasses) ? data.preferredClasses : [],
-            preferredMediums: Array.isArray(data.preferredMediums) ? data.preferredMediums : [],
-            categories: Array.isArray(data.categories) ? data.categories : [],
-            availableDays: Array.isArray(data.availableDays) ? data.availableDays : [],
-            selectedCategories: Array.isArray(data.selectedCategories) ? data.selectedCategories : undefined,
-            categoryCvs: data.categoryCvs && typeof data.categoryCvs === 'object' ? data.categoryCvs : undefined,
-            categoryCompletion: data.categoryCompletion && typeof data.categoryCompletion === 'object' ? data.categoryCompletion : undefined,
-            customSubjects: Array.isArray(data.customSubjects) ? data.customSubjects : [],
-            customClasses: Array.isArray(data.customClasses) ? data.customClasses : [],
-            customMediums: Array.isArray(data.customMediums) ? data.customMediums : []
-          } as TutorProfile;
-        });
+        const firestoreTutors = snapshot.docs.map(d => this.normalizeTutorDoc(d.id, d.data()));
         this.firestoreSynced.tutors = true;
         this.state.tutors = firestoreTutors;
         this.saveState();
-        this.notify();
-      }, (err) => console.warn('[Firestore] tutors listener note:', err));
 
-      // 3. Live Tuition Jobs
+        // Keep public_tutors mirror synchronized when Admin views dashboard
+        firestoreTutors.forEach(t => {
+          if (t.verificationStatus === 'verified') {
+            this.saveDocToFirestore('public_tutors', t.id, this.toPublicTutorProjection(t));
+          }
+        });
+      }, (err) => console.warn('[Firestore] admin tutors listener note:', err))
+    );
+
+    // 3. All Jobs
+    this.roleUnsubs.push(
       onSnapshot(collection(db, 'jobs'), (snapshot) => {
-        const firestoreJobs = snapshot.docs.map(d => {
-          const data = d.data() as any;
-          return {
-            ...data,
-            id: d.id || data.id,
-            subjects: Array.isArray(data.subjects) ? data.subjects : [],
-            classLevel: data.classLevel || 'Class 9',
-            medium: data.medium || 'Bangla Medium',
-            area: data.area || 'Dhanmondi',
-            district: data.district || 'Dhaka',
-            status: data.status || 'published',
-            salary: typeof data.salary === 'number' ? data.salary : (Number(data.salary) || 0),
-            totalApplications: typeof data.totalApplications === 'number' ? data.totalApplications : 0
-          } as TuitionJob;
-        });
         this.firestoreSynced.jobs = true;
-        this.state.jobs = firestoreJobs;
+        this.state.jobs = snapshot.docs.map(d => this.normalizeJobDoc(d.id, d.data()));
         this.saveState();
-        this.notify();
-      }, (err) => console.warn('[Firestore] jobs listener note:', err));
+      }, (err) => console.warn('[Firestore] admin jobs listener note:', err))
+    );
 
-      // 4. Live Job Applications
+    // 4. All Applications
+    this.roleUnsubs.push(
       onSnapshot(collection(db, 'applications'), (snapshot) => {
-        const firestoreApps = snapshot.docs.map(d => {
-          const data = d.data() as any;
-          return {
-            ...data,
-            id: d.id || data.id
-          } as JobApplication;
-        });
         this.firestoreSynced.applications = true;
-        this.state.applications = firestoreApps;
+        this.state.applications = snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id } as JobApplication));
         this.saveState();
-        this.notify();
-      }, (err) => console.warn('[Firestore] applications listener note:', err));
+      }, (err) => console.warn('[Firestore] admin applications listener note:', err))
+    );
 
-      // 5. Live Users
+    // 5. All Users
+    this.roleUnsubs.push(
       onSnapshot(collection(db, 'users'), (snapshot) => {
-        const firestoreUsers = snapshot.docs.map(d => {
-          const data = d.data() as any;
-          return {
-            ...data,
-            id: data.id || d.id
-          } as User;
-        });
+        const firestoreUsers = snapshot.docs.map(d => ({ ...(d.data() as any), id: (d.data() as any).id || d.id } as User));
         const hasAdmin = firestoreUsers.some(u => u.role === 'admin');
         this.firestoreSynced.users = true;
         this.state.users = hasAdmin ? firestoreUsers : [INITIAL_USERS[0], ...firestoreUsers];
         this.saveState();
-        this.notify();
-      }, (err) => console.warn('[Firestore] users listener note:', err));
+      }, (err) => console.warn('[Firestore] admin users listener note:', err))
+    );
 
-      // 6. Live Demos, Confirmations, Payments, Certificates, Reviews
-      onSnapshot(collection(db, 'demos'), (snapshot) => {
-        this.firestoreSynced.demos = true;
-        this.state.demos = snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id } as DemoClass));
-        this.saveState();
-        this.notify();
-      }, () => {});
+    // 6. All Remaining Operational Collections
+    const adminSimpleCols: Array<{
+      col: string;
+      apply: (docs: any[]) => void;
+    }> = [
+      { col: 'demos', apply: (docs) => { this.state.demos = docs; } },
+      { col: 'confirmations', apply: (docs) => { this.state.confirmations = docs; } },
+      { col: 'attendance', apply: (docs) => { this.state.attendance = docs; } },
+      { col: 'payments', apply: (docs) => { this.state.payments = docs; } },
+      { col: 'certificates', apply: (docs) => { this.state.certificates = docs; } },
+      { col: 'reviews', apply: (docs) => { this.state.reviews = docs; } },
+      { col: 'notices', apply: (docs) => { if (docs.length > 0 || this.firestoreSynced.notices) this.state.notices = docs; } },
+      { col: 'messages', apply: (docs) => { this.state.messages = docs; } },
+      { col: 'notifications', apply: (docs) => { this.state.notifications = docs; } },
+      { col: 'referrals', apply: (docs) => { this.state.referrals = docs; } },
+      { col: 'progress_reports', apply: (docs) => { this.state.progressReports = docs; } },
+      { col: 'chat_conversations', apply: (docs) => { this.state.conversations = docs; } },
+      { col: 'chat_messages', apply: (docs) => { this.state.chatMessages = docs; } }
+    ];
 
-      onSnapshot(collection(db, 'confirmations'), (snapshot) => {
-        this.firestoreSynced.confirmations = true;
-        this.state.confirmations = snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id } as TuitionConfirmation));
-        this.saveState();
-        this.notify();
-      }, () => {});
+    adminSimpleCols.forEach(({ col, apply }) => {
+      this.roleUnsubs.push(
+        onSnapshot(collection(db, col), (snapshot) => {
+          this.firestoreSynced[col] = true;
+          apply(snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id })));
+          this.saveState();
+        }, () => {})
+      );
+    });
 
-      onSnapshot(collection(db, 'payments'), (snapshot) => {
-        this.firestoreSynced.payments = true;
-        this.state.payments = snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id } as PaymentRecord));
-        this.saveState();
-        this.notify();
-      }, () => {});
+    // 7. Admin Security Settings (strictly admin-only document)
+    this.roleUnsubs.push(
+      onSnapshot(doc(db, 'settings', 'adminSecurity'), (snap) => {
+        if (snap.exists()) {
+          const LEGACY_DEFAULT_HASH = '9ba5b4d71a7b4455e4230a991e795c0fd2d91c179ee0671b7add49cf9be962fb';
+          const incomingSec = snap.data() as any;
+          this.state.settings = {
+            ...this.state.settings,
+            adminSecurity: {
+              ...this.state.settings.adminSecurity,
+              ...incomingSec,
+              adminPasswordHash:
+                incomingSec.adminPasswordHash === '5078' || incomingSec.adminPasswordHash === LEGACY_DEFAULT_HASH
+                  ? ''
+                  : (incomingSec.adminPasswordHash || ''),
+              adminPinHash:
+                incomingSec.adminPinHash === LEGACY_DEFAULT_HASH
+                  ? ''
+                  : (incomingSec.adminPinHash || '')
+            }
+          };
+          this.saveState();
+        }
+      }, () => {})
+    );
 
-      onSnapshot(collection(db, 'certificates'), (snapshot) => {
-        this.firestoreSynced.certificates = true;
-        this.state.certificates = snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id } as CertificateRecord));
-        this.saveState();
-        this.notify();
-      }, () => {});
+    // Ensure settings/public doc is initialized in Firestore on first admin visit
+    getDoc(doc(db, 'settings', 'public')).then((snap) => {
+      if (!snap.exists()) {
+        const { adminSecurity: _omit, ...publicSettings } = this.state.settings;
+        this.saveDocToFirestore('settings', 'public', publicSettings);
+      }
+    }).catch(() => {});
+  }
 
-      onSnapshot(collection(db, 'reviews'), (snapshot) => {
-        this.firestoreSynced.reviews = true;
-        this.state.reviews = snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id } as ReviewRecord));
-        this.saveState();
-        this.notify();
-      }, () => {});
-    } catch (err) {
-      console.warn('[Firestore] setupRealtimeListeners failed:', err);
+  private attachUserScopedListeners(uid: string): void {
+    // 1. Own User profile(s)
+    this.roleUnsubs.push(
+      onSnapshot(
+        query(collection(db, 'users'), where('firebaseUid', '==', uid), limit(5)),
+        (snapshot) => {
+          this.firestoreSynced.users = true;
+          const ownUsers = snapshot.docs.map(d => ({ ...(d.data() as any), id: (d.data() as any).id || d.id } as User));
+          const map = new Map<string, User>();
+          this.state.users.forEach(u => {
+            if (u.role === 'admin') map.set(u.id, u);
+          });
+          ownUsers.forEach(u => map.set(u.id, u));
+          this.state.users = Array.from(map.values());
+          this.saveState();
+        },
+        () => {}
+      )
+    );
+
+    // 2. Own Tutor profile (merged with public_tutors)
+    this.roleUnsubs.push(
+      onSnapshot(
+        query(collection(db, 'tutors'), where('firebaseUid', '==', uid), limit(5)),
+        (snapshot) => {
+          this.firestoreSynced.tutors = true;
+          this.privateOwnTutors = snapshot.docs.map(d => this.normalizeTutorDoc(d.id, d.data()));
+          this.mergeScopedTutors();
+        },
+        () => {}
+      )
+    );
+
+    // 3. Own Requests
+    this.roleUnsubs.push(
+      onSnapshot(
+        query(collection(db, 'requests'), where('guardianFirebaseUid', '==', uid), limit(50)),
+        (snapshot) => {
+          this.firestoreSynced.requests = true;
+          this.state.requests = snapshot.docs
+            .map(d => this.normalizeRequestDoc(d.id, d.data()))
+            .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+          this.saveState();
+        },
+        () => {}
+      )
+    );
+
+    // 4. Own Jobs (merged with public published jobs)
+    this.roleUnsubs.push(
+      onSnapshot(
+        query(collection(db, 'jobs'), where('guardianFirebaseUid', '==', uid), limit(50)),
+        (snapshot) => {
+          this.ownJobs = snapshot.docs.map(d => this.normalizeJobDoc(d.id, d.data()));
+          this.mergeScopedJobs();
+        },
+        () => {}
+      )
+    );
+
+    // 5. Own Applications (as tutor or guardian)
+    this.roleUnsubs.push(
+      onSnapshot(
+        query(collection(db, 'applications'), where('tutorFirebaseUid', '==', uid), limit(100)),
+        (snapshot) => {
+          this.firestoreSynced.applications = true;
+          this.tutorOwnApps = snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id } as JobApplication));
+          this.mergeScopedApplications();
+        },
+        () => {}
+      )
+    );
+    this.roleUnsubs.push(
+      onSnapshot(
+        query(collection(db, 'applications'), where('guardianFirebaseUid', '==', uid), limit(100)),
+        (snapshot) => {
+          this.firestoreSynced.applications = true;
+          this.guardianOwnApps = snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id } as JobApplication));
+          this.mergeScopedApplications();
+        },
+        () => {}
+      )
+    );
+
+    // 6. Participant-scoped collections
+    const participantCollections: Array<{ col: string; apply: (docs: any[]) => void }> = [
+      { col: 'demos', apply: (docs) => { this.state.demos = docs; } },
+      { col: 'confirmations', apply: (docs) => { this.state.confirmations = docs; } },
+      { col: 'attendance', apply: (docs) => { this.state.attendance = docs; } },
+      { col: 'payments', apply: (docs) => { this.state.payments = docs; } },
+      { col: 'chat_conversations', apply: (docs) => { this.state.conversations = docs; } },
+      { col: 'chat_messages', apply: (docs) => { this.state.chatMessages = docs; } },
+      { col: 'progress_reports', apply: (docs) => { this.state.progressReports = docs; } }
+    ];
+
+    participantCollections.forEach(({ col, apply }) => {
+      this.roleUnsubs.push(
+        onSnapshot(
+          query(collection(db, col), where('participantUids', 'array-contains', uid), limit(100)),
+          (snapshot) => {
+            this.firestoreSynced[col] = true;
+            apply(snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id })));
+            this.saveState();
+          },
+          () => {}
+        )
+      );
+    });
+
+    // 7. Own Certificates, Notifications, Referrals & Own Reviews
+    this.roleUnsubs.push(
+      onSnapshot(
+        query(collection(db, 'certificates'), where('tutorFirebaseUid', '==', uid), limit(50)),
+        (snapshot) => {
+          this.firestoreSynced.certificates = true;
+          this.state.certificates = snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id } as CertificateRecord));
+          this.saveState();
+        },
+        () => {}
+      )
+    );
+    this.roleUnsubs.push(
+      onSnapshot(
+        query(collection(db, 'notifications'), where('firebaseUid', '==', uid), limit(100)),
+        (snapshot) => {
+          this.firestoreSynced.notifications = true;
+          this.state.notifications = snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id } as NotificationItem));
+          this.saveState();
+        },
+        () => {}
+      )
+    );
+    this.roleUnsubs.push(
+      onSnapshot(
+        query(collection(db, 'referrals'), where('referrerFirebaseUid', '==', uid), limit(50)),
+        (snapshot) => {
+          this.firestoreSynced.referrals = true;
+          this.state.referrals = snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id } as ReferralRecord));
+          this.saveState();
+        },
+        () => {}
+      )
+    );
+    this.roleUnsubs.push(
+      onSnapshot(
+        query(collection(db, 'reviews'), where('participantUids', 'array-contains', uid), limit(100)),
+        (snapshot) => {
+          this.ownReviews = snapshot.docs.map(d => ({ ...(d.data() as any), id: d.id } as ReviewRecord));
+          this.mergeScopedReviews();
+        },
+        () => {}
+      )
+    );
+  }
+
+  public clearPrivateSessionData(): void {
+    this.privateOwnTutors = [];
+    this.ownJobs = [];
+    this.tutorOwnApps = [];
+    this.guardianOwnApps = [];
+    this.ownReviews = [];
+
+    this.state = {
+      ...this.state,
+      users: this.state.users.filter(u => u.role === 'admin').map(u => ({
+        ...u,
+        passwordHash: undefined,
+        passwordSalt: undefined,
+        adminPinHash: undefined,
+        adminPinSalt: undefined
+      })),
+      tutors: this.publicVerifiedTutors.length > 0 ? this.publicVerifiedTutors : [],
+      requests: [],
+      jobs: this.publicPublishedJobs.length > 0 ? this.publicPublishedJobs : [],
+      applications: [],
+      demos: [],
+      confirmations: [],
+      attendance: [],
+      payments: [],
+      certificates: [],
+      reviews: this.publicApprovedReviews.length > 0 ? this.publicApprovedReviews : [],
+      notifications: [],
+      messages: [],
+      referrals: [],
+      conversations: [],
+      chatMessages: [],
+      progressReports: []
+    };
+    this.saveState();
+  }
+
+  public hydrateSignedInUser(user: User, tutor?: TutorProfile | null): void {
+    const cleanUser: User = { ...user };
+    const existingUsers = this.state.users.filter(u => u.id !== cleanUser.id);
+    this.state.users = [...existingUsers, cleanUser];
+
+    if (tutor) {
+      const normalized = this.normalizeTutorDoc(tutor.id, tutor);
+      this.privateOwnTutors = [normalized, ...this.privateOwnTutors.filter(t => t.id !== normalized.id)];
+      this.mergeScopedTutors();
+    } else {
+      this.saveState();
     }
   }
 
@@ -736,9 +1263,34 @@ class Store {
   public async saveDocToFirestore(col: string, id: string, data: any): Promise<void> {
     try {
       const sanitized = JSON.parse(JSON.stringify(data));
+      if (col === 'users' && sanitized && typeof sanitized === 'object') {
+        delete sanitized.password;
+        delete sanitized.adminPinHash;
+        delete sanitized.adminPinSalt;
+        if (sanitized.firebaseAuthSynced === true) {
+          delete sanitized.passwordHash;
+          delete sanitized.passwordSalt;
+        }
+      }
+      if (col === 'tutors' && sanitized && typeof sanitized === 'object') {
+        delete sanitized.password;
+        delete sanitized.passwordHash;
+        delete sanitized.passwordSalt;
+        if (!sanitized.firebaseUid && auth.currentUser?.uid && sanitized.userId === this.state.users.find(u => u.firebaseUid === auth.currentUser?.uid)?.id) {
+          sanitized.firebaseUid = auth.currentUser.uid;
+        }
+      }
       await setDoc(doc(db, col, id), sanitized);
+      if (col === 'tutors' && sanitized?.verificationStatus === 'verified') {
+        const pubProj = JSON.parse(JSON.stringify(this.toPublicTutorProjection(sanitized as TutorProfile)));
+        await setDoc(doc(db, 'public_tutors', id), pubProj).catch(() => {});
+      }
     } catch (err) {
-      console.warn(`[Firestore] Failed writing document ${col}/${id}:`, err);
+      try {
+        handleFirestoreError(err, OperationType.WRITE, `${col}/${id}`);
+      } catch {
+        // Error already logged in structured JSON format via handleFirestoreError
+      }
     }
   }
 
@@ -746,7 +1298,11 @@ class Store {
     try {
       await deleteDoc(doc(db, col, id));
     } catch (err) {
-      console.warn(`[Firestore] Failed deleting document ${col}/${id}:`, err);
+      try {
+        handleFirestoreError(err, OperationType.DELETE, `${col}/${id}`);
+      } catch {
+        // Error already logged cleanly
+      }
     }
   }
 
@@ -754,7 +1310,10 @@ class Store {
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 8000);
-      const res = await fetch('/api/sync', { signal: controller.signal });
+      const res = await fetch('/api/sync', {
+        signal: controller.signal,
+        headers: this.getAuthHeaders()
+      });
       clearTimeout(timeoutId);
 
       if (res.ok) {
@@ -788,7 +1347,7 @@ class Store {
             this.state.applications = s.applications;
             changed = true;
           }
-          if (!this.firestoreSynced.tutors && Array.isArray(s.tutors) && s.tutors.length > 0 && this.state.tutors.length === 0) {
+          if (!this.firestoreSynced.tutors && !this.firestoreSynced.public_tutors && Array.isArray(s.tutors) && s.tutors.length > 0 && this.state.tutors.length === 0) {
             this.state.tutors = s.tutors;
             changed = true;
           }
@@ -796,13 +1355,12 @@ class Store {
             this.state.users = s.users;
             changed = true;
           }
-          if (s.adminSecurity) {
+          if (s.settings && !this.firestoreSynced.settings) {
+            const { adminSecurity: _omit, ...pubSettings } = s.settings;
             this.state.settings = {
               ...this.state.settings,
-              adminSecurity: {
-                ...this.state.settings.adminSecurity,
-                ...s.adminSecurity
-              }
+              ...pubSettings,
+              adminSecurity: this.state.settings.adminSecurity
             };
             changed = true;
           }
@@ -816,7 +1374,7 @@ class Store {
         }
       }
     } catch {
-      // offline / local fallback
+      // offline / static Netlify hosting
     }
   }
 
@@ -836,6 +1394,7 @@ class Store {
           const cleanTutors = (Array.isArray(parsed.tutors) ? parsed.tutors : [])
             .filter((t: TutorProfile) => !t.id.startsWith('tut_01') && !t.id.startsWith('tut_02') && !t.id.startsWith('tut_03') && !t.id.startsWith('tut_04'));
 
+          const rawAdminSec = parsed.settings?.adminSecurity || {};
           const loadedSettings = {
             ...DEFAULT_SETTINGS,
             ...(parsed.settings || {}),
@@ -855,7 +1414,16 @@ class Store {
             },
             adminSecurity: {
               ...DEFAULT_SETTINGS.adminSecurity,
-              ...(parsed.settings?.adminSecurity || {})
+              ...rawAdminSec,
+              adminPasswordHash:
+                rawAdminSec.adminPasswordHash === '5078' ||
+                rawAdminSec.adminPasswordHash === '9ba5b4d71a7b4455e4230a991e795c0fd2d91c179ee0671b7add49cf9be962fb'
+                  ? ''
+                  : (rawAdminSec.adminPasswordHash || ''),
+              adminPinHash:
+                rawAdminSec.adminPinHash === '9ba5b4d71a7b4455e4230a991e795c0fd2d91c179ee0671b7add49cf9be962fb'
+                  ? ''
+                  : (rawAdminSec.adminPinHash || '')
             }
           };
 
@@ -983,10 +1551,22 @@ class Store {
     this.logActivity('SETTINGS_UPDATED', 'Updated central platform configuration.');
     this.saveState();
 
+    // Always write non-sensitive public fields to settings/public (strip adminSecurity)
+    const { adminSecurity: _omitSecurity, ...publicSettings } = this.state.settings;
+    if (auth.currentUser) {
+      this.saveDocToFirestore('settings', 'public', publicSettings);
+    }
+
     if (newSettings.adminSecurity) {
+      if (auth.currentUser) {
+        this.saveDocToFirestore('settings', 'adminSecurity', {
+          ...this.state.settings.adminSecurity,
+          updatedAt: new Date().toISOString()
+        });
+      }
       fetch('/api/admin/security', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAuthHeaders(),
         body: JSON.stringify(newSettings.adminSecurity)
       }).catch(() => {});
     }
@@ -1018,6 +1598,7 @@ class Store {
       const baseTutor: TutorProfile = {
         id: tutorId,
         userId: id,
+        firebaseUid: userData.firebaseUid || auth.currentUser?.uid,
         fullName: userData.name || '',
         photo: '',
         gender: userData.gender === 'female' ? 'female' : 'male',
@@ -1181,25 +1762,26 @@ class Store {
     this.saveState();
 
     this.deleteDocFromFirestore('users', guardianId);
+    const hdrs = this.getAuthHeaders();
     linkedDemos.forEach(d => {
       this.deleteDocFromFirestore('demos', d.id);
-      fetch(`/api/demos/${d.id}`, { method: 'DELETE' }).catch(() => {});
+      fetch(`/api/demos/${d.id}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
     });
     linkedConfs.forEach(c => {
       this.deleteDocFromFirestore('confirmations', c.id);
-      fetch(`/api/confirmations/${c.id}`, { method: 'DELETE' }).catch(() => {});
+      fetch(`/api/confirmations/${c.id}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
     });
     linkedAtt.forEach(a => this.deleteDocFromFirestore('attendance', a.id));
     linkedPays.forEach(p => {
       this.deleteDocFromFirestore('payments', p.id);
-      fetch(`/api/payments/${p.id}`, { method: 'DELETE' }).catch(() => {});
+      fetch(`/api/payments/${p.id}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
     });
     linkedRevs.forEach(r => {
       this.deleteDocFromFirestore('reviews', r.id);
-      fetch(`/api/reviews/${r.id}`, { method: 'DELETE' }).catch(() => {});
+      fetch(`/api/reviews/${r.id}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
     });
 
-    fetch(`/api/users/${guardianId}`, { method: 'DELETE' }).catch(() => {});
+    fetch(`/api/users/${guardianId}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
   }
 
   // Tutors
@@ -1265,38 +1847,40 @@ class Store {
     this.saveState();
 
     // Cascade delete from Firestore & Express
+    const hdrs = this.getAuthHeaders();
     this.deleteDocFromFirestore('tutors', tutorId);
-    fetch(`/api/tutors/${tutorId}`, { method: 'DELETE' }).catch(() => {});
+    this.deleteDocFromFirestore('public_tutors', tutorId);
+    fetch(`/api/tutors/${tutorId}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
 
     if (tutor?.userId) {
       this.deleteDocFromFirestore('users', tutor.userId);
-      fetch(`/api/users/${tutor.userId}`, { method: 'DELETE' }).catch(() => {});
+      fetch(`/api/users/${tutor.userId}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
     }
 
     linkedApps.forEach(a => {
       this.deleteDocFromFirestore('applications', a.id);
-      fetch(`/api/applications/${a.id}`, { method: 'DELETE' }).catch(() => {});
+      fetch(`/api/applications/${a.id}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
     });
     linkedDemos.forEach(d => {
       this.deleteDocFromFirestore('demos', d.id);
-      fetch(`/api/demos/${d.id}`, { method: 'DELETE' }).catch(() => {});
+      fetch(`/api/demos/${d.id}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
     });
     linkedConfs.forEach(c => {
       this.deleteDocFromFirestore('confirmations', c.id);
-      fetch(`/api/confirmations/${c.id}`, { method: 'DELETE' }).catch(() => {});
+      fetch(`/api/confirmations/${c.id}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
     });
     linkedAtt.forEach(a => this.deleteDocFromFirestore('attendance', a.id));
     linkedPays.forEach(p => {
       this.deleteDocFromFirestore('payments', p.id);
-      fetch(`/api/payments/${p.id}`, { method: 'DELETE' }).catch(() => {});
+      fetch(`/api/payments/${p.id}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
     });
     linkedRevs.forEach(r => {
       this.deleteDocFromFirestore('reviews', r.id);
-      fetch(`/api/reviews/${r.id}`, { method: 'DELETE' }).catch(() => {});
+      fetch(`/api/reviews/${r.id}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
     });
     linkedCerts.forEach(c => {
       this.deleteDocFromFirestore('certificates', c.id);
-      fetch(`/api/certificates/${c.id}`, { method: 'DELETE' }).catch(() => {});
+      fetch(`/api/certificates/${c.id}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
     });
     affectedJobs.forEach(j => {
       this.saveDocToFirestore('jobs', j.id, j);
@@ -1622,9 +2206,12 @@ class Store {
     const updatedTutor = this.getTutorById(tutorId);
     if (updatedTutor) {
       this.saveDocToFirestore('tutors', tutorId, updatedTutor);
+      if (status !== 'verified') {
+        this.deleteDocFromFirestore('public_tutors', tutorId);
+      }
       fetch('/api/tutors', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAuthHeaders(),
         body: JSON.stringify(updatedTutor)
       }).catch(() => {});
     }
@@ -1734,9 +2321,12 @@ class Store {
     const updatedTutor = this.getTutorById(tutorId);
     if (updatedTutor) {
       this.saveDocToFirestore('tutors', tutorId, updatedTutor);
+      if (!isVerified) {
+        this.deleteDocFromFirestore('public_tutors', tutorId);
+      }
       fetch('/api/tutors', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAuthHeaders(),
         body: JSON.stringify(updatedTutor)
       }).catch(() => {});
     }
@@ -1747,6 +2337,7 @@ class Store {
     const id = `req_${Date.now()}`;
     const newReq: TuitionRequest = {
       ...request,
+      guardianFirebaseUid: request.guardianFirebaseUid || this.resolveFirebaseUid(request.guardianId) || auth.currentUser?.uid,
       id,
       status: 'pending',
       createdAt: new Date().toISOString()
@@ -1802,6 +2393,7 @@ class Store {
       status: 'published',
       guardianRequestId: req.id,
       guardianId: req.guardianId,
+      guardianFirebaseUid: req.guardianFirebaseUid || this.resolveFirebaseUid(req.guardianId),
       guardianName: req.guardianName,
       totalApplications: 0,
       ...jobOverrides
@@ -1829,7 +2421,7 @@ class Store {
     // 2. Dual-sync with Express server
     fetch(`/api/requests/${requestId}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.getAuthHeaders(),
       body: JSON.stringify({ status: 'converted_to_job', createdJob: newJob })
     }).catch(() => {});
 
@@ -1854,7 +2446,7 @@ class Store {
 
     fetch(`/api/requests/${requestId}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.getAuthHeaders(),
       body: JSON.stringify(updates)
     }).catch(() => {});
   }
@@ -1868,7 +2460,8 @@ class Store {
     this.deleteDocFromFirestore('requests', requestId);
 
     fetch(`/api/requests/${requestId}`, {
-      method: 'DELETE'
+      method: 'DELETE',
+      headers: this.getAuthHeaders()
     }).catch(() => {});
 
     // Cascade-delete any live job circulars created from this guardian request
@@ -1937,6 +2530,7 @@ class Store {
     const id = `JOB-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
     const newJob: TuitionJob = {
       ...jobData,
+      guardianFirebaseUid: jobData.guardianFirebaseUid || this.resolveFirebaseUid(jobData.guardianId),
       id,
       totalApplications: 0
     };
@@ -1951,7 +2545,7 @@ class Store {
     this.saveDocToFirestore('jobs', newJob.id, newJob);
     fetch('/api/jobs', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.getAuthHeaders(),
       body: JSON.stringify(newJob)
     }).catch(() => {});
     return newJob;
@@ -1971,7 +2565,7 @@ class Store {
       this.saveDocToFirestore('jobs', jobId, updatedJob);
       fetch(`/api/jobs/${jobId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAuthHeaders(),
         body: JSON.stringify(updates)
       }).catch(() => {});
     }
@@ -1991,7 +2585,7 @@ class Store {
       this.saveDocToFirestore('jobs', jobId, updatedJob);
       fetch(`/api/jobs/${jobId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAuthHeaders(),
         body: JSON.stringify({ status })
       }).catch(() => {});
     }
@@ -2010,6 +2604,8 @@ class Store {
     this.state.confirmations = this.state.confirmations.filter(c => c.jobId !== jobId);
     linkedConvs.forEach(c => this.deleteConversation(c.id));
 
+    const hdrs = this.getAuthHeaders();
+
     // If this job was created from a guardian request and the request wasn't itself deleted, mark it rejected/unlisted
     if (!skipRequestUpdate && targetJob?.guardianRequestId) {
       const linkedReq = this.state.requests.find(r => r.id === targetJob.guardianRequestId);
@@ -2019,7 +2615,7 @@ class Store {
         this.saveDocToFirestore('requests', linkedReq.id, updatedReq);
         fetch(`/api/requests/${linkedReq.id}`, {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: hdrs,
           body: JSON.stringify({ status: 'rejected' })
         }).catch(() => {});
       }
@@ -2029,19 +2625,19 @@ class Store {
     this.saveState();
 
     this.deleteDocFromFirestore('jobs', jobId);
-    fetch(`/api/jobs/${jobId}`, { method: 'DELETE' }).catch(() => {});
+    fetch(`/api/jobs/${jobId}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
 
     linkedApps.forEach(a => {
       this.deleteDocFromFirestore('applications', a.id);
-      fetch(`/api/applications/${a.id}`, { method: 'DELETE' }).catch(() => {});
+      fetch(`/api/applications/${a.id}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
     });
     linkedDemos.forEach(d => {
       this.deleteDocFromFirestore('demos', d.id);
-      fetch(`/api/demos/${d.id}`, { method: 'DELETE' }).catch(() => {});
+      fetch(`/api/demos/${d.id}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
     });
     linkedConfs.forEach(c => {
       this.deleteDocFromFirestore('confirmations', c.id);
-      fetch(`/api/confirmations/${c.id}`, { method: 'DELETE' }).catch(() => {});
+      fetch(`/api/confirmations/${c.id}`, { method: 'DELETE', headers: hdrs }).catch(() => {});
     });
   }
 
@@ -2077,7 +2673,7 @@ class Store {
       this.saveDocToFirestore('jobs', jobId, updatedJob);
       fetch(`/api/jobs/${jobId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getAuthHeaders(),
         body: JSON.stringify({
           status: 'filled',
           assignedTutorId: tutorId,
@@ -2106,11 +2702,18 @@ class Store {
     const job = this.state.jobs.find(j => j.id === params.jobId);
     if (!job) throw new Error('Job not found.');
 
+    const tutorUid = tutor.firebaseUid || this.resolveFirebaseUid(tutor.userId) || auth.currentUser?.uid;
+    const guardianUid = job.guardianFirebaseUid || this.resolveFirebaseUid(job.guardianId);
+    const participantUids = [tutorUid, guardianUid].filter((v): v is string => Boolean(v));
+
     const appId = `app_${Date.now()}`;
     const newApp: JobApplication = {
       id: appId,
       jobId: params.jobId,
       tutorId: params.tutorId,
+      tutorFirebaseUid: tutorUid,
+      guardianFirebaseUid: guardianUid,
+      participantUids,
       tutorName: tutor.fullName,
       tutorPhoto: tutor.photo,
       tutorUniversity: tutor.university,
@@ -2190,7 +2793,7 @@ class Store {
 
     fetch(`/api/applications/${appId}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.getAuthHeaders(),
       body: JSON.stringify({ status, adminNote, guardianNote })
     }).catch(() => {});
   }
@@ -2213,7 +2816,7 @@ class Store {
 
     fetch(`/api/applications/${appId}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.getAuthHeaders(),
       body: JSON.stringify(updates)
     }).catch(() => {});
   }
@@ -2239,7 +2842,8 @@ class Store {
       }
 
       fetch(`/api/applications/${appId}`, {
-        method: 'DELETE'
+        method: 'DELETE',
+        headers: this.getAuthHeaders()
       }).catch(() => {});
     }
   }
@@ -2293,9 +2897,17 @@ class Store {
   // Demo Classes (Feature 4: Free Demo Class Booking & Scheduling System)
   public scheduleDemoClass(demoData: Omit<DemoClass, 'id'>): DemoClass {
     const id = `demo_${Date.now()}`;
+    const tutorObj = this.getTutorById(demoData.tutorId);
+    const guardianUid = this.resolveFirebaseUid(demoData.guardianId);
+    const tutorUid = tutorObj?.firebaseUid || this.resolveFirebaseUid(tutorObj?.userId || demoData.tutorId);
+    const participantUids = Array.from(new Set([guardianUid, tutorUid].filter((u): u is string => Boolean(u))));
+
     const newDemo: DemoClass = { 
       ...demoData, 
       id,
+      ...(guardianUid ? { guardianFirebaseUid: guardianUid } : {}),
+      ...(tutorUid ? { tutorFirebaseUid: tutorUid } : {}),
+      ...(participantUids.length > 0 ? { participantUids } : {}),
       meetingLink: demoData.meetingLink || (demoData.mode === 'online' ? `https://meet.google.com/tuh-${Math.random().toString(36).substring(2, 6)}-${Math.random().toString(36).substring(2, 5)}` : undefined),
       createdAt: demoData.createdAt || new Date().toISOString().split('T')[0]
     };
@@ -2451,7 +3063,7 @@ class Store {
     this.saveState();
 
     this.deleteDocFromFirestore('demos', demoId);
-    fetch(`/api/demos/${demoId}`, { method: 'DELETE' }).catch(() => {});
+    fetch(`/api/demos/${demoId}`, { method: 'DELETE', headers: this.getAuthHeaders() }).catch(() => {});
   }
 
   public updateDemoResult(
@@ -2535,7 +3147,18 @@ class Store {
   // Tuition Confirmation
   public confirmTuition(confirmationData: Omit<TuitionConfirmation, 'id'>): TuitionConfirmation {
     const id = `conf_${Date.now()}`;
-    const newConf: TuitionConfirmation = { ...confirmationData, id };
+    const tutorObj = this.getTutorById(confirmationData.tutorId);
+    const guardianUid = this.resolveFirebaseUid(confirmationData.guardianId);
+    const tutorUid = tutorObj?.firebaseUid || this.resolveFirebaseUid(tutorObj?.userId || confirmationData.tutorId);
+    const participantUids = Array.from(new Set([guardianUid, tutorUid].filter((u): u is string => Boolean(u))));
+
+    const newConf: TuitionConfirmation = {
+      ...confirmationData,
+      id,
+      ...(guardianUid ? { guardianFirebaseUid: guardianUid } : {}),
+      ...(tutorUid ? { tutorFirebaseUid: tutorUid } : {}),
+      ...(participantUids.length > 0 ? { participantUids } : {})
+    };
     this.state.confirmations = [newConf, ...this.state.confirmations];
 
     const tutor = this.getTutorById(confirmationData.tutorId);
@@ -2596,15 +3219,21 @@ class Store {
     this.saveState();
 
     this.deleteDocFromFirestore('confirmations', confId);
-    fetch(`/api/confirmations/${confId}`, { method: 'DELETE' }).catch(() => {});
+    fetch(`/api/confirmations/${confId}`, { method: 'DELETE', headers: this.getAuthHeaders() }).catch(() => {});
   }
 
   // Feature 5: Class Attendance & Study Log Tracker
   public logClassAttendance(record: Omit<AttendanceRecord, 'id'>): AttendanceRecord {
     const id = `att_${Date.now()}`;
+    const tutorObj = this.getTutorById(record.tutorId);
+    const guardianUid = this.resolveFirebaseUid(record.guardianId);
+    const tutorUid = tutorObj?.firebaseUid || this.resolveFirebaseUid(tutorObj?.userId || record.tutorId);
+    const participantUids = Array.from(new Set([guardianUid, tutorUid].filter((u): u is string => Boolean(u))));
+
     const newRecord: AttendanceRecord = {
       ...record,
       id,
+      ...(participantUids.length > 0 ? { participantUids } : {}),
       durationMinutes: record.durationMinutes || 90,
       time: record.time || '০৫:৩০ PM',
       verifiedByGuardian: record.verifiedByGuardian || false
@@ -2635,6 +3264,7 @@ class Store {
 
     this.logActivity('ATTENDANCE_LOGGED', `Tutor ${record.tutorName} logged attendance for ${record.studentName} on ${record.date}`);
     this.saveState();
+    this.saveDocToFirestore('attendance', newRecord.id, newRecord);
     updatedConfs.forEach(c => this.saveDocToFirestore('confirmations', c.id, c));
     return newRecord;
   }
@@ -2666,6 +3296,9 @@ class Store {
 
     this.logActivity('ATTENDANCE_VERIFIED', `Attendance ${attendanceId} verified: ${verified}`);
     this.saveState();
+    if (target) {
+      this.saveDocToFirestore('attendance', attendanceId, target);
+    }
   }
 
   public deleteAttendance(attendanceId: string) {
@@ -2692,6 +3325,10 @@ class Store {
   }): PaymentRecord {
     const id = `PAY-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
     const receiptNumber = `TH-REC-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const tutorObj = this.getTutorById(paymentData.tutorId);
+    const guardianUid = this.resolveFirebaseUid(paymentData.guardianId);
+    const tutorUid = tutorObj?.firebaseUid || this.resolveFirebaseUid(tutorObj?.userId || paymentData.tutorId);
+    const participantUids = Array.from(new Set([guardianUid, tutorUid].filter((u): u is string => Boolean(u))));
 
     const newPayment: PaymentRecord = {
       id,
@@ -2699,6 +3336,7 @@ class Store {
       tutorName: paymentData.tutorName,
       guardianId: paymentData.guardianId,
       guardianName: paymentData.guardianName,
+      ...(participantUids.length > 0 ? { participantUids } : {}),
       studentName: paymentData.studentName || 'শিক্ষার্থী',
       jobId: paymentData.jobId,
       amount: paymentData.amount,
@@ -2781,6 +3419,9 @@ class Store {
     const id = `PAY-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
     const tutor = this.getTutorById(tutorId);
     const guardian = this.getUserById(guardianId);
+    const guardianUid = guardian?.firebaseUid || this.resolveFirebaseUid(guardianId);
+    const tutorUid = tutor?.firebaseUid || this.resolveFirebaseUid(tutor?.userId || tutorId);
+    const participantUids = Array.from(new Set([guardianUid, tutorUid].filter((u): u is string => Boolean(u))));
 
     const newBill: PaymentRecord = {
       id,
@@ -2788,6 +3429,7 @@ class Store {
       tutorName: tutor?.fullName || 'শিক্ষক',
       guardianId,
       guardianName: guardian?.name || 'অভিভাবক',
+      ...(participantUids.length > 0 ? { participantUids } : {}),
       jobId,
       amount,
       month,
@@ -2818,7 +3460,15 @@ class Store {
 
   public addPayment(record: Omit<PaymentRecord, 'id'>): PaymentRecord {
     const id = `PAY-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
-    const newRecord: PaymentRecord = { ...record, id };
+    const tutorObj = this.getTutorById(record.tutorId);
+    const guardianUid = this.resolveFirebaseUid(record.guardianId);
+    const tutorUid = tutorObj?.firebaseUid || this.resolveFirebaseUid(tutorObj?.userId || record.tutorId);
+    const participantUids = Array.from(new Set([guardianUid, tutorUid].filter((u): u is string => Boolean(u))));
+    const newRecord: PaymentRecord = {
+      ...record,
+      id,
+      ...(participantUids.length > 0 ? { participantUids } : {})
+    };
     this.state.payments = [newRecord, ...this.state.payments];
     this.saveState();
     this.saveDocToFirestore('payments', newRecord.id, newRecord);
@@ -2846,17 +3496,20 @@ class Store {
     this.saveState();
 
     this.deleteDocFromFirestore('payments', paymentId);
-    fetch(`/api/payments/${paymentId}`, { method: 'DELETE' }).catch(() => {});
+    fetch(`/api/payments/${paymentId}`, { method: 'DELETE', headers: this.getAuthHeaders() }).catch(() => {});
   }
 
   // Feature 5: Experience Certificate Management
   public issueCertificate(cert: Omit<CertificateRecord, 'id' | 'verificationCode'>): CertificateRecord {
     const id = `CERT-TH-${Math.floor(1000 + Math.random() * 9000)}`;
     const verificationCode = `TH-VER-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const tutorObj = this.getTutorById(cert.tutorId);
+    const tutorUid = cert.tutorFirebaseUid || tutorObj?.firebaseUid || this.resolveFirebaseUid(tutorObj?.userId || cert.tutorId);
     const newCert: CertificateRecord = {
       ...cert,
       id,
       verificationCode,
+      ...(tutorUid ? { tutorFirebaseUid: tutorUid } : {}),
       gradeHonor: cert.gradeHonor || 'Outstanding Mentor',
       issuedBy: cert.issuedBy || 'TutorHat Academic Verification Board'
     };
@@ -2905,7 +3558,7 @@ class Store {
     this.saveState();
 
     this.deleteDocFromFirestore('certificates', certId);
-    fetch(`/api/certificates/${certId}`, { method: 'DELETE' }).catch(() => {});
+    fetch(`/api/certificates/${certId}`, { method: 'DELETE', headers: this.getAuthHeaders() }).catch(() => {});
   }
 
   public getUserById(userId: string): User | undefined {
@@ -2915,9 +3568,16 @@ class Store {
   // Feature 2: Reviews & Ratings System
   public submitReview(review: Omit<ReviewRecord, 'id' | 'date' | 'status'>): ReviewRecord {
     const id = `rev_${Date.now()}`;
+    const tutorObj = this.getTutorById(review.tutorId);
+    const guardianUid = this.resolveFirebaseUid(review.guardianId);
+    const tutorUid = tutorObj?.firebaseUid || this.resolveFirebaseUid(tutorObj?.userId || review.tutorId);
+    const participantUids = Array.from(new Set([guardianUid, tutorUid].filter((u): u is string => Boolean(u))));
+
     const newReview: ReviewRecord = {
       ...review,
       id,
+      ...(guardianUid ? { guardianFirebaseUid: guardianUid } : {}),
+      ...(participantUids.length > 0 ? { participantUids } : {}),
       date: new Date().toISOString().split('T')[0],
       status: 'pending',
       helpfulCount: review.helpfulCount || 0
@@ -3083,12 +3743,23 @@ class Store {
     this.state.notices = [newNotice, ...this.state.notices];
     this.logActivity('NOTICE_CREATED', `Created notice: "${newNotice.title}"`);
     this.saveState();
+    this.saveDocToFirestore('notices', newNotice.id, newNotice);
     return newNotice;
   }
 
   public updateNotice(noticeId: string, updates: Partial<NoticeItem>) {
-    this.state.notices = this.state.notices.map(n => n.id === noticeId ? { ...n, ...updates } : n);
+    let updated: NoticeItem | undefined;
+    this.state.notices = this.state.notices.map(n => {
+      if (n.id === noticeId) {
+        updated = { ...n, ...updates };
+        return updated;
+      }
+      return n;
+    });
     this.saveState();
+    if (updated) {
+      this.saveDocToFirestore('notices', noticeId, updated);
+    }
   }
 
   public deleteNotice(noticeId: string) {
@@ -3125,12 +3796,23 @@ class Store {
 
     this.logActivity('CONTACT_MESSAGE_RECEIVED', `Inquiry received from ${newMsg.name} (${newMsg.mobile})`);
     this.saveState();
+    this.saveDocToFirestore('messages', newMsg.id, newMsg);
     return newMsg;
   }
 
   public updateMessageStatus(msgId: string, status: ContactMessage['status']) {
-    this.state.messages = this.state.messages.map(m => m.id === msgId ? { ...m, status } : m);
+    let updated: ContactMessage | undefined;
+    this.state.messages = this.state.messages.map(m => {
+      if (m.id === msgId) {
+        updated = { ...m, status };
+        return updated;
+      }
+      return m;
+    });
     this.saveState();
+    if (updated) {
+      this.saveDocToFirestore('messages', msgId, updated);
+    }
   }
 
   public deleteContactMessage(msgId: string, performedBy: string = 'Admin') {
@@ -3143,13 +3825,16 @@ class Store {
   // Referral System (Section 36)
   public createReferral(data: Omit<ReferralRecord, 'id' | 'date'>): ReferralRecord {
     const id = `ref_${Date.now()}`;
+    const referrerFirebaseUid = data.referrerFirebaseUid || this.resolveFirebaseUid(data.referrerId);
     const newRef: ReferralRecord = {
       ...data,
       id,
+      ...(referrerFirebaseUid ? { referrerFirebaseUid } : {}),
       date: new Date().toISOString().split('T')[0]
     };
     this.state.referrals = [newRef, ...this.state.referrals];
     this.saveState();
+    this.saveDocToFirestore('referrals', newRef.id, newRef);
     return newRef;
   }
 
@@ -3158,18 +3843,23 @@ class Store {
   }
 
   public updateReferralStatus(referralId: string, status: ReferralRecord['status'], rewardStatus?: ReferralRecord['rewardStatus']) {
+    let updated: ReferralRecord | undefined;
     this.state.referrals = this.state.referrals.map(r => {
       if (r.id === referralId) {
-        return {
+        updated = {
           ...r,
           status,
           rewardStatus: rewardStatus || r.rewardStatus
         };
+        return updated;
       }
       return r;
     });
     this.logActivity('REFERRAL_UPDATED', `Updated referral ${referralId} status to ${status}`);
     this.saveState();
+    if (updated) {
+      this.saveDocToFirestore('referrals', referralId, updated);
+    }
   }
 
   public deleteReferral(referralId: string, performedBy: string = 'Admin') {
@@ -3242,6 +3932,7 @@ class Store {
     this.state.users = [newAdmin, ...this.state.users];
     this.logActivity('ADMIN_CREATED', `Created new admin account for ${newAdmin.name} (${newAdmin.email}) [${newAdmin.adminRoleLevel}]`, performedBy);
     this.saveState();
+    this.saveDocToFirestore('users', newAdmin.id, newAdmin);
     return newAdmin;
   }
 
@@ -3257,6 +3948,7 @@ class Store {
     if (updated) {
       this.logActivity('ADMIN_ROLE_UPDATED', `Updated admin ${updated.name} role to ${roleLevel}`, performedBy);
       this.saveState();
+      this.saveDocToFirestore('users', adminId, updated);
     }
     return updated;
   }
@@ -3273,6 +3965,7 @@ class Store {
     if (updated) {
       this.logActivity('ADMIN_STATUS_UPDATED', `Changed admin ${updated.name} status to ${status}`, performedBy);
       this.saveState();
+      this.saveDocToFirestore('users', adminId, updated);
     }
     return updated;
   }
@@ -3391,24 +4084,50 @@ class Store {
   // Notifications
   public addNotification(item: Omit<NotificationItem, 'id' | 'read' | 'date'>) {
     const id = `notif_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const firebaseUid = item.firebaseUid || this.resolveFirebaseUid(item.userId);
     const newNotif: NotificationItem = {
       ...item,
       id,
+      ...(firebaseUid ? { firebaseUid } : {}),
       read: false,
       date: new Date().toISOString()
     };
     this.state.notifications = [newNotif, ...this.state.notifications];
     this.saveState();
+    if (auth.currentUser) {
+      this.saveDocToFirestore('notifications', newNotif.id, newNotif);
+    }
   }
 
   public markNotificationAsRead(notifId: string) {
-    this.state.notifications = this.state.notifications.map(n => n.id === notifId ? { ...n, read: true } : n);
+    let updated: NotificationItem | undefined;
+    this.state.notifications = this.state.notifications.map(n => {
+      if (n.id === notifId) {
+        updated = { ...n, read: true };
+        return updated;
+      }
+      return n;
+    });
     this.saveState();
+    if (updated && auth.currentUser) {
+      this.saveDocToFirestore('notifications', notifId, updated);
+    }
   }
 
   public markAllNotificationsAsRead(userId: string) {
-    this.state.notifications = this.state.notifications.map(n => n.userId === userId ? { ...n, read: true } : n);
+    const changed: NotificationItem[] = [];
+    this.state.notifications = this.state.notifications.map(n => {
+      if (n.userId === userId && !n.read) {
+        const next = { ...n, read: true };
+        changed.push(next);
+        return next;
+      }
+      return n;
+    });
     this.saveState();
+    if (auth.currentUser) {
+      changed.forEach(n => this.saveDocToFirestore('notifications', n.id, n));
+    }
   }
 
   // Real Database Statistics (Section 68)
@@ -3473,9 +4192,14 @@ class Store {
       return existing;
     }
 
+    const guardianUid = guardian?.firebaseUid || this.resolveFirebaseUid(guardianUserId);
+    const tutorUid = tutor?.firebaseUid || this.resolveFirebaseUid(tutorUserId);
+    const participantUids = Array.from(new Set([guardianUid, tutorUid].filter((u): u is string => Boolean(u))));
+
     const newConv: ChatConversation = {
       id: `conv_${Date.now()}`,
       participantIds: [guardianUserId, tutorUserId],
+      ...(participantUids.length > 0 ? { participantUids } : {}),
       guardianId: guardianUserId,
       guardianName: guardian?.name || 'অভিভাবক',
       guardianPhone: guardian?.phone || '',
@@ -3494,6 +4218,7 @@ class Store {
 
     this.state.conversations = [newConv, ...this.state.conversations];
     this.saveState();
+    this.saveDocToFirestore('chat_conversations', newConv.id, newConv);
     return newConv;
   }
 
@@ -3508,6 +4233,17 @@ class Store {
     messageType?: 'text' | 'template' | 'system' | 'proposal';
     receiverRole?: 'tutor' | 'guardian' | 'admin';
   }): ChatMessage {
+    const conv = this.state.conversations.find(c => c.id === params.conversationId);
+    const senderUid = this.resolveFirebaseUid(params.senderId);
+    const receiverUid = this.resolveFirebaseUid(params.receiverId);
+    const participantUids = Array.from(
+      new Set([
+        ...(conv?.participantUids || []),
+        senderUid,
+        receiverUid
+      ].filter((u): u is string => Boolean(u)))
+    );
+
     const newMsg: ChatMessage = {
       id: `msg_chat_${Date.now()}`,
       conversationId: params.conversationId,
@@ -3516,6 +4252,7 @@ class Store {
       senderRole: params.senderRole,
       receiverId: params.receiverId,
       receiverName: params.receiverName,
+      ...(participantUids.length > 0 ? { participantUids } : {}),
       text: params.text,
       createdAt: new Date().toISOString(),
       read: false,
@@ -3525,16 +4262,19 @@ class Store {
     this.state.chatMessages = [...this.state.chatMessages, newMsg];
 
     // Update conversation
+    let updatedConv: ChatConversation | undefined;
     this.state.conversations = this.state.conversations.map(c => {
       if (c.id === params.conversationId) {
         const isReceiverGuardian = params.receiverRole === 'guardian' || params.senderRole === 'tutor' || c.guardianId === params.receiverId;
-        return {
+        updatedConv = {
           ...c,
+          ...(participantUids.length > 0 ? { participantUids } : {}),
           lastMessageText: params.text,
           lastMessageTime: newMsg.createdAt,
           unreadCountGuardian: isReceiverGuardian ? c.unreadCountGuardian + 1 : c.unreadCountGuardian,
           unreadCountTutor: !isReceiverGuardian ? c.unreadCountTutor + 1 : c.unreadCountTutor
         };
+        return updatedConv;
       }
       return c;
     });
@@ -3549,29 +4289,42 @@ class Store {
 
     this.logActivity('CHAT_MESSAGE_SENT', `Chat message sent from ${params.senderName} to ${params.receiverName}`);
     this.saveState();
+    this.saveDocToFirestore('chat_messages', newMsg.id, newMsg);
+    if (updatedConv) {
+      this.saveDocToFirestore('chat_conversations', updatedConv.id, updatedConv);
+    }
     return newMsg;
   }
 
   public markConversationAsRead(conversationId: string, currentUserId: string) {
+    const readMsgs: ChatMessage[] = [];
     this.state.chatMessages = this.state.chatMessages.map(m => {
       if (m.conversationId === conversationId && m.receiverId === currentUserId && !m.read) {
-        return { ...m, read: true };
+        const next = { ...m, read: true };
+        readMsgs.push(next);
+        return next;
       }
       return m;
     });
 
+    let updatedConv: ChatConversation | undefined;
     this.state.conversations = this.state.conversations.map(c => {
       if (c.id === conversationId) {
         if (c.guardianId === currentUserId) {
-          return { ...c, unreadCountGuardian: 0 };
+          updatedConv = { ...c, unreadCountGuardian: 0 };
         } else {
-          return { ...c, unreadCountTutor: 0 };
+          updatedConv = { ...c, unreadCountTutor: 0 };
         }
+        return updatedConv;
       }
       return c;
     });
 
     this.saveState();
+    readMsgs.forEach(m => this.saveDocToFirestore('chat_messages', m.id, m));
+    if (updatedConv) {
+      this.saveDocToFirestore('chat_conversations', updatedConv.id, updatedConv);
+    }
   }
 
   public getAllConversations(): ChatConversation[] {
@@ -3616,10 +4369,16 @@ class Store {
   public submitProgressReport(report: Omit<StudentProgressReport, 'id' | 'reportCode' | 'createdAt'>): StudentProgressReport {
     const id = `rep_${Date.now()}`;
     const reportCode = `TH-REP-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
+    const tutorObj = this.getTutorById(report.tutorId);
+    const guardianUid = this.resolveFirebaseUid(report.guardianId);
+    const tutorUid = tutorObj?.firebaseUid || this.resolveFirebaseUid(tutorObj?.userId || report.tutorId);
+    const participantUids = Array.from(new Set([guardianUid, tutorUid].filter((u): u is string => Boolean(u))));
+
     const newReport: StudentProgressReport = {
       ...report,
       id,
       reportCode,
+      ...(participantUids.length > 0 ? { participantUids } : {}),
       createdAt: new Date().toISOString()
     };
 
@@ -3635,6 +4394,7 @@ class Store {
 
     this.logActivity('PROGRESS_REPORT_SUBMITTED', `Progress report submitted for ${report.studentName} (${reportCode})`);
     this.saveState();
+    this.saveDocToFirestore('progress_reports', newReport.id, newReport);
     return newReport;
   }
 
@@ -3806,9 +4566,10 @@ class Store {
       await this.deleteDocFromFirestore('requests', req.id);
     }
 
-    // 2. Purge test tutors from Firestore
+    // 2. Purge test tutors from Firestore (and public_tutors)
     for (const tut of identified.testTutors) {
       await this.deleteDocFromFirestore('tutors', tut.id);
+      await this.deleteDocFromFirestore('public_tutors', tut.id);
     }
 
     // 3. Purge test jobs from Firestore
@@ -3823,7 +4584,7 @@ class Store {
 
     // 5. Purge test users from Firestore (Super Admin is strictly guarded)
     for (const u of identified.testUsers) {
-      if (u.id !== 'user_admin_01' && u.email !== 'admin@tutorhat.com' && u.phone !== '01752617360') {
+      if (u.id !== 'user_admin_01' && u.email !== 'admin@tutorhat.com' && u.email !== 'mamuntv01980@gmail.com' && u.phone !== '01752617360') {
         await this.deleteDocFromFirestore('users', u.id);
       }
     }
@@ -3865,11 +4626,12 @@ class Store {
   public async clearDemoData() {
     // Delete all non-admin records from Firestore as well as local state
     const nonAdminUsers = this.state.users.filter(
-      u => u.role !== 'admin' && u.id !== 'user_admin_01' && u.email !== 'admin@tutorhat.com' && u.phone !== '01752617360'
+      u => u.role !== 'admin' && u.id !== 'user_admin_01' && u.email !== 'admin@tutorhat.com' && u.email !== 'mamuntv01980@gmail.com' && u.phone !== '01752617360'
     );
     const deletePromises: Promise<void>[] = [
       ...nonAdminUsers.map(u => this.deleteDocFromFirestore('users', u.id)),
       ...this.state.tutors.map(t => this.deleteDocFromFirestore('tutors', t.id)),
+      ...this.state.tutors.map(t => this.deleteDocFromFirestore('public_tutors', t.id)),
       ...this.state.requests.map(r => this.deleteDocFromFirestore('requests', r.id)),
       ...this.state.jobs.map(j => this.deleteDocFromFirestore('jobs', j.id)),
       ...this.state.applications.map(a => this.deleteDocFromFirestore('applications', a.id)),
@@ -3890,7 +4652,7 @@ class Store {
 
     // Keep admins, clear all sample/application data
     const adminUsers = this.state.users.filter(
-      u => u.role === 'admin' || u.id === 'user_admin_01' || u.email === 'admin@tutorhat.com'
+      u => u.role === 'admin' || u.id === 'user_admin_01' || u.email === 'admin@tutorhat.com' || u.email === 'mamuntv01980@gmail.com'
     );
     this.state = {
       ...this.state,
@@ -3918,7 +4680,10 @@ class Store {
     this.notify();
 
     await Promise.allSettled(deletePromises);
-    await fetch('/api/reset-demo', { method: 'POST' }).catch(() => {});
+    await fetch('/api/reset-demo', {
+      method: 'POST',
+      headers: this.getAuthHeaders()
+    }).catch(() => {});
   }
 }
 

@@ -175,6 +175,7 @@ export interface TutorProfile {
   preferredClassLevel: string;
 
   // Verification & Status
+  firebaseUid?: string;
   verificationStatus: 'draft' | 'pending' | 'verified' | 'rejected' | 'suspended';
   rejectionReason?: string;
   completionPercentage: number;
@@ -206,6 +207,7 @@ export interface TutorProfile {
 export interface TuitionRequest {
   id: string;
   guardianId: string;
+  guardianFirebaseUid?: string;
   guardianName: string;
   phone: string;
   location: string;
@@ -262,6 +264,7 @@ export interface TuitionJob {
   status: TuitionJobStatus;
   guardianRequestId?: string;
   guardianId?: string;
+  guardianFirebaseUid?: string;
   guardianName?: string;
   totalApplications: number;
   assignedTutorId?: string;
@@ -273,6 +276,9 @@ export interface JobApplication {
   id: string;
   jobId: string;
   tutorId: string;
+  tutorFirebaseUid?: string;
+  guardianFirebaseUid?: string;
+  participantUids?: string[];
   tutorName: string;
   tutorPhoto: string;
   tutorUniversity: string;
@@ -289,6 +295,9 @@ export interface JobApplication {
 export interface DemoClass {
   id: string;
   tutorId: string;
+  tutorFirebaseUid?: string;
+  guardianFirebaseUid?: string;
+  participantUids?: string[];
   tutorName: string;
   tutorPhone: string;
   tutorPhoto?: string;
@@ -317,6 +326,9 @@ export interface DemoClass {
 export interface TuitionConfirmation {
   id: string;
   tutorId: string;
+  tutorFirebaseUid?: string;
+  guardianFirebaseUid?: string;
+  participantUids?: string[];
   tutorName: string;
   guardianId: string;
   guardianName: string;
@@ -346,6 +358,9 @@ export interface AttendanceRecord {
   id: string;
   date: string;
   tutorId: string;
+  tutorFirebaseUid?: string;
+  guardianFirebaseUid?: string;
+  participantUids?: string[];
   tutorName: string;
   guardianId: string;
   studentName: string;
@@ -363,6 +378,9 @@ export interface AttendanceRecord {
 export interface PaymentRecord {
   id: string;
   tutorId: string;
+  tutorFirebaseUid?: string;
+  guardianFirebaseUid?: string;
+  participantUids?: string[];
   tutorName: string;
   guardianId: string;
   guardianName: string;
@@ -385,6 +403,7 @@ export interface PaymentRecord {
 export interface CertificateRecord {
   id: string;
   tutorId: string;
+  tutorFirebaseUid?: string;
   tutorName: string;
   title: string;
   issueDate: string;
@@ -408,6 +427,9 @@ export interface ReviewRecord {
   id: string;
   tutorId: string;
   guardianId: string;
+  guardianFirebaseUid?: string;
+  tutorFirebaseUid?: string;
+  participantUids?: string[];
   guardianName: string;
   studentGradeOrSubject?: string;
   rating: number; // 1 to 5
@@ -427,6 +449,7 @@ export interface ReviewRecord {
 export interface NotificationItem {
   id: string;
   userId: string;
+  firebaseUid?: string;
   title: string;
   message: string;
   type: 'job' | 'application' | 'demo' | 'confirmation' | 'verification' | 'payment' | 'system' | 'notice';
@@ -460,6 +483,7 @@ export interface ContactMessage {
 export interface ChatMessage {
   id: string;
   conversationId: string;
+  participantUids?: string[];
   senderId: string;
   senderName: string;
   senderRole: 'tutor' | 'guardian' | 'admin';
@@ -474,6 +498,7 @@ export interface ChatMessage {
 export interface ChatConversation {
   id: string;
   participantIds: string[]; // [guardianUserId, tutorUserId]
+  participantUids?: string[];
   guardianId: string;
   guardianName: string;
   guardianPhone?: string;
@@ -499,6 +524,7 @@ export interface StudentProgressReport {
   tutorName: string;
   tutorUniversity?: string;
   guardianId: string;
+  participantUids?: string[];
   guardianName: string;
   studentName: string;
   subject: string;
@@ -518,6 +544,7 @@ export interface StudentProgressReport {
 export interface ReferralRecord {
   id: string;
   referrerId: string;
+  referrerFirebaseUid?: string;
   referrerName: string;
   referredUserId?: string;
   referredUserName?: string;

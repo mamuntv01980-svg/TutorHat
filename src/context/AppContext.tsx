@@ -1,7 +1,17 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
+import { doc, getDoc } from 'firebase/firestore';
 import { User, TutorProfile, UserRole, SystemSettings, TutorCategoryType } from '../types';
 import { store, StoreState } from '../services/store';
-import { isAdminSessionValid, getAdminSession, clearAdminSession } from '../services/adminAuth';
+import { auth, db } from '../services/firebase';
+import {
+  isAdminSessionValid,
+  getAdminSession,
+  clearAdminSession,
+  createAdminSession,
+  isAuthorizedAdminEmail,
+  ensureAdminRegistryDoc
+} from '../services/adminAuth';
 import { signOutFirebaseUser } from '../services/userAuth';
 
 export type AppView = 
@@ -195,6 +205,41 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
   }, [activeView]);
 
+  // Restore verified Admin PWA session from Firebase Auth state (survives Android PWA cold starts/reopens)
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) return;
+      try {
+        const emailAllowed = fbUser.emailVerified && isAuthorizedAdminEmail(fbUser.email);
+        let inAdminsCollection = false;
+        if (emailAllowed) {
+          await ensureAdminRegistryDoc(fbUser).catch(() => {});
+          inAdminsCollection = true;
+        } else {
+          const adminDocSnap = await getDoc(doc(db, 'admins', fbUser.uid)).catch(() => null);
+          inAdminsCollection = Boolean(adminDocSnap?.exists());
+        }
+
+        if (inAdminsCollection && activeView === 'admin-dashboard') {
+          const admin = store.ensureAdminUser();
+          const existingSession = getAdminSession();
+          if (!existingSession || existingSession.firebaseUid !== fbUser.uid) {
+            createAdminSession(admin.id, 'google', {
+              email: fbUser.email || undefined,
+              firebaseUid: fbUser.uid
+            });
+          }
+          setIsAdminAuthenticated(true);
+          setCurrentUserId(admin.id);
+          try {
+            localStorage.setItem('tutorhat_active_user_id', admin.id);
+          } catch {}
+        }
+      } catch {}
+    });
+    return () => unsubscribe();
+  }, [activeView]);
+
   const resolvedUser = currentUserId
     ? storeState.users.find(u => u.id === currentUserId) || null
     : null;
@@ -276,6 +321,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       localStorage.removeItem('tutorhat_active_user_id');
     } catch {}
     clearAdminSession();
+    store.clearPrivateSessionData();
     signOutFirebaseUser().catch(() => {});
     setActiveView('choose-role');
   };
